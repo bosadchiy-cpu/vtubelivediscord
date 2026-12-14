@@ -3,7 +3,7 @@ import { listen, emitTo } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { api, upload, connect, session, thumbUrl, fmtSize, getModel } from './api.js';
-import { makeThumb, createRenderer, DEFAULT_VIEW } from './render/index.js';
+import { makeThumb, createRenderer, DEFAULT_VIEW, clampView } from './render/index.js';
 
 // ---------- tiny DOM helper (textContent only: user data never becomes HTML) ----------
 function h(tag, props = {}, ...kids) {
@@ -136,7 +136,7 @@ async function watch(f) {
   const w = new WebviewWindow('overlay', {
     url: `overlay.html?id=${f.id}&name=${encodeURIComponent(f.tag)}`,
     title: `Avatar Link — ${f.tag}`,
-    transparent: true, decorations: false, alwaysOnTop: true, skipTaskbar: true, shadow: false,
+    transparent: true, decorations: false, alwaysOnTop: localStorage.overlayOnTop !== '0', skipTaskbar: true, shadow: false,
     resizable: true, focus: false, width: g.w, height: g.h, x: g.x, y: g.y,
   });
   w.once('tauri://destroyed', () => { S.watching = null; render(); });
@@ -269,8 +269,7 @@ function sendView() {
 function setView(v) {
   const m = selModel();
   if (!m) return;
-  const c = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
-  v = { cx: c(v.cx, -1, 1), cy: c(v.cy, -0.5, 1.5), h: c(v.h, 0.1, 2) };
+  v = clampView(v);
   localStorage['view:' + m.hash] = JSON.stringify(v);
   if (preview.r) { preview.r.setView(v); preview.r.render(0); }
   for (const [k, , , , , toUi] of SLIDERS) { const i = document.getElementById('view-' + k); if (i) i.value = toUi(v[k]); }
@@ -408,6 +407,8 @@ function render() {
   const main = h('main.main', {},
     S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
       h('button.btn', { onclick: () => emitTo('overlay', 'overlay-toggle-lock') }, 'Закрепить / переместить'),
+      h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { emitTo('overlay', 'overlay-toggle-top'); setTimeout(render, 150); } },
+        localStorage.overlayOnTop !== '0' ? 'Поверх окон: вкл' : 'Поверх окон: выкл'),
       h('button.btn', { onclick: closeOverlay }, 'Закрыть')),
     { friends: pageFriends, library: pageLibrary, stream: pageStream }[S.page]());
   const scroll = app.querySelector('.main')?.scrollTop ?? 0;

@@ -3,6 +3,9 @@
 /** Framing chosen by the streamer: the model point at the window centre (cx, cy) and the visible
  * height (h), all in fractions of the model's height; cy is measured up from the feet. */
 export const DEFAULT_VIEW = { cx: 0, cy: 0.5, h: 1.1 };
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+/** Same limits the server enforces. */
+export const clampView = (v) => ({ cx: clamp(v.cx, -1, 1), cy: clamp(v.cy, -0.5, 1.5), h: clamp(v.h, 0.1, 2) });
 export async function createRenderer(kind, canvas, bytes) {
   if (kind === 'vrm') return (await import('./vrm.js')).createVrm(canvas, bytes);
   if (kind === 'live2d') {

@@ -17,6 +17,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # tungstenite pulls rustls without a crypto backend; ring builds with plain MSVC (no cmake/nasm).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+
 [profile.release]
 lto = true
 codegen-units = 1

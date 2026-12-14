@@ -13,28 +13,36 @@
     #frame { position: absolute; inset: 0; border: 2px dashed rgba(102, 192, 244, .9); border-radius: 10px; display: none; cursor: move;
       background: rgba(102, 192, 244, .06); }
     #hint { position: absolute; top: 50px; left: 0; right: 0; text-align: center; color: #fff; text-shadow: 0 1px 3px #000; font-size: 12px; pointer-events: none; }
-    .unlocked #frame { display: block; }
+    .unlocked #frame, .framing #frame { display: block; }
+    .framing #frame { border-color: rgba(255, 190, 80, .95); background: rgba(255, 190, 80, .06); cursor: grab; }
+    .framing #frame:active { cursor: grabbing; }
 
     /* hover toolbar: shown while the cursor is over the window */
     #bar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; padding: 3px;
       border-radius: 999px; background: rgba(15, 18, 24, .88); box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
       opacity: 0; pointer-events: none; transition: opacity .15s; }
-    .hover #bar, .unlocked #bar { opacity: 1; pointer-events: auto; }
+    .hover #bar, .unlocked #bar, .framing #bar { opacity: 1; pointer-events: auto; }
     #bar button { min-width: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 999px; background: none; color: #dfe6ee;
       font: 600 15px system-ui, sans-serif; cursor: pointer; }
     #bar button:hover { background: rgba(255, 255, 255, .12); }
+    #bar button.on { background: rgba(102, 192, 244, .3); }
+    #bar .sep { width: 1px; height: 18px; background: rgba(255, 255, 255, .2); margin: 0 3px; }
     #bar #pct { font-size: 12px; min-width: 48px; }
     #bar #close:hover { background: #c1394c; }
   </style>
 </head>
 <body>
   <div id="stage"></div>
-  <div id="frame"><div id="hint">Перетащите мышкой · колесо — размер · двойной клик — закрепить</div></div>
+  <div id="frame"><div id="hint"></div></div>
   <div id="bar" role="toolbar" aria-label="Окно аватара">
     <button id="minus" title="Уменьшить" aria-label="Уменьшить">−</button>
     <button id="pct" title="Сбросить размер">100%</button>
     <button id="plus" title="Увеличить" aria-label="Увеличить">+</button>
-    <button id="move" title="Переместить">✥</button>
+    <span class="sep"></span>
+    <button id="framebtn" title="Свой кадр: двигать и приближать аватар">🔍</button>
+    <button id="reset" title="Вернуть кадр стримера" hidden>↺</button>
+    <button id="top" title="Поверх всех окон">📌</button>
+    <button id="move" title="Переместить окно">✥</button>
     <button id="close" title="Закрыть" aria-label="Закрыть">×</button>
   </div>
   <div id="msg"></div>

@@ -1,9 +1,9 @@
 // Transparent always-on-top window that shows a friend's avatar live.
 import { getCurrentWindow, cursorPosition, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
-import { isTauri } from '@tauri-apps/api/core';
+import { isTauri, invoke } from '@tauri-apps/api/core';
 import { connect, getModel } from './api.js';
-import { createRenderer } from './render/index.js';
+import { createRenderer, DEFAULT_VIEW, clampView } from './render/index.js';
 
 // Outside Tauri (plain browser preview) the window controls are skipped.
 const win = isTauri() ? getCurrentWindow() : null;
@@ -18,20 +18,58 @@ const BASE_W = 360; // logical width shown as 100%
 const body = document.body;
 const bar = document.getElementById('bar');
 const $ = (id) => document.getElementById(id);
-let locked = localStorage.overlayLocked === '1';
 let geom = null; // outer rect in physical pixels
 let ignoring = null;
 const setIgnore = (v) => { if (win && v !== ignoring) { ignoring = v; win.setIgnoreCursorEvents(v); } };
 
-function setLocked(v) {
-  locked = v;
-  localStorage.overlayLocked = v ? '1' : '0';
-  body.classList.toggle('unlocked', !v);
-  $('move').textContent = v ? '✥' : '📌';
-  $('move').title = v ? 'Переместить' : 'Закрепить';
-  setIgnore(v); // locked = clicks go through to the desktop
+// 'locked': clicks go through to the desktop; 'move': drag the window; 'frame': drag/zoom the avatar inside it
+let mode = 'locked';
+const HINTS = { move: 'Перетащите окно · колесо — размер окна · двойной клик — готово', frame: 'Тяните аватар · колесо — приблизить · двойной клик — готово' };
+function setMode(m) {
+  mode = m;
+  if (m !== 'frame') localStorage.overlayLocked = m === 'locked' ? '1' : '0';
+  body.classList.toggle('unlocked', m === 'move');
+  body.classList.toggle('framing', m === 'frame');
+  $('hint').textContent = HINTS[m] ?? '';
+  $('move').textContent = m === 'move' ? '✔' : '✥';
+  $('move').title = m === 'move' ? 'Готово' : 'Переместить окно';
+  $('framebtn').textContent = m === 'frame' ? '✔' : '🔍';
+  $('framebtn').classList.toggle('on', m === 'frame');
+  setIgnore(m === 'locked');
 }
-setLocked(locked);
+setMode(localStorage.overlayLocked === '1' ? 'locked' : 'move');
+const setLocked = (v) => setMode(v ? 'locked' : 'move');
+
+// ---------- framing: the streamer's choice, unless the friend set their own ----------
+let streamerView = null, myView = null;
+const myKey = () => 'myview:' + streamer.id;
+function loadMyView() { try { myView = JSON.parse(localStorage[myKey()]); } catch { myView = null; } }
+loadMyView();
+const effView = () => ({ ...DEFAULT_VIEW, ...(myView ?? streamerView) });
+function applyView() {
+  renderer?.setView(effView());
+  $('reset').hidden = !myView;
+}
+function setMyView(v) {
+  myView = clampView(v);
+  localStorage[myKey()] = JSON.stringify(myView);
+  applyView();
+}
+$('reset').onclick = () => { myView = null; localStorage.removeItem(myKey()); applyView(); };
+
+// ---------- always on top (the Rust side also keeps it above the taskbar) ----------
+let onTop = localStorage.overlayOnTop !== '0';
+async function setOnTop(v) {
+  onTop = v;
+  localStorage.overlayOnTop = v ? '1' : '0';
+  $('top').classList.toggle('on', v);
+  $('top').title = v ? 'Поверх всех окон: вкл' : 'Поверх всех окон: выкл (панель задач и окна закрывают аватар)';
+  if (!win) return;
+  await win.setAlwaysOnTop(v);
+  await invoke('set_on_top', { on: v });
+}
+setOnTop(onTop);
+$('top').onclick = () => setOnTop(!onTop);
 
 const curW = () => (geom ? geom.w / devicePixelRatio : innerWidth);
 const updatePct = () => { $('pct').textContent = Math.round((curW() / BASE_W) * 100) + '%'; };
@@ -49,18 +87,42 @@ async function scaleTo(logicalW) {
 $('minus').onclick = () => scaleTo(curW() / 1.15);
 $('plus').onclick = () => scaleTo(curW() * 1.15);
 $('pct').onclick = () => scaleTo(BASE_W);
-$('move').onclick = () => setLocked(!locked);
+$('move').onclick = () => setMode(mode === 'move' ? 'locked' : 'move');
+$('framebtn').onclick = () => setMode(mode === 'frame' ? 'locked' : 'frame');
 $('close').onclick = () => win?.close();
-addEventListener('wheel', (e) => scaleTo(curW() * (e.deltaY < 0 ? 1.1 : 1 / 1.1)), { passive: true });
+addEventListener('wheel', (e) => {
+  const zoomIn = e.deltaY < 0;
+  if (mode === 'frame') { const v = effView(); setMyView({ ...v, h: v.h * (zoomIn ? 1 / 1.1 : 1.1) }); }
+  else scaleTo(curW() * (zoomIn ? 1.1 : 1 / 1.1));
+}, { passive: true });
 
 const frame = $('frame');
-frame.addEventListener('mousedown', (e) => { if (e.button === 0 && e.target === frame) win?.startDragging(); });
-frame.addEventListener('dblclick', () => setLocked(true));
+let pan = null;
+frame.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.target !== frame) return;
+  if (mode === 'move') return win?.startDragging();
+  pan = { x: e.clientX, y: e.clientY, v: effView() };
+  frame.setPointerCapture(e.pointerId);
+});
+frame.addEventListener('pointermove', (e) => {
+  if (!pan) return;
+  const k = pan.v.h / innerHeight; // model heights per pixel
+  setMyView({ ...pan.v, cx: pan.v.cx - (e.clientX - pan.x) * k, cy: pan.v.cy + (e.clientY - pan.y) * k });
+});
+frame.addEventListener('pointerup', () => { pan = null; });
+frame.addEventListener('dblclick', () => setMode('locked'));
 addEventListener('resize', () => { renderer?.resize(innerWidth, innerHeight); updatePct(); });
 
 if (win) {
-  listen('overlay-toggle-lock', () => setLocked(!locked));
-  listen('overlay-watch', (e) => { streamer = e.payload; ws.send({ t: 'watch', id: streamer.id }); });
+  listen('overlay-toggle-lock', () => setLocked(mode !== 'locked'));
+  listen('overlay-toggle-top', () => setOnTop(!onTop));
+  listen('overlay-watch', (e) => {
+    streamer = e.payload;
+    streamerView = null;
+    loadMyView();
+    applyView();
+    ws.send({ t: 'watch', id: streamer.id });
+  });
 
   let saveTimer;
   const refreshGeom = async () => {
@@ -85,7 +147,7 @@ if (win) {
     const x = c.x - geom.x, y = c.y - geom.y;
     const inside = x >= 0 && y >= 0 && x < geom.w && y < geom.h;
     body.classList.toggle('hover', inside);
-    if (!locked) return;
+    if (mode !== 'locked') return;
     const r = bar.getBoundingClientRect(), k = devicePixelRatio;
     setIgnore(!(inside && x >= r.left * k && x <= r.right * k && y >= r.top * k && y <= r.bottom * k));
   }, 100);
@@ -96,7 +158,7 @@ if (win) {
 }
 
 // ---------- stream ----------
-let renderer = null, model = null, schema = null, view = null, lastFrame = 0;
+let renderer = null, model = null, schema = null, lastFrame = 0;
 
 async function load(hash, kind) {
   model = hash;
@@ -113,7 +175,7 @@ async function load(hash, kind) {
     if (model !== hash) return r.dispose();
     renderer = r;
     renderer.resize(innerWidth, innerHeight);
-    if (view) renderer.setView(view);
+    renderer.setView(effView());
     if (schema) renderer.setSchema(schema);
     show('');
   } catch (e) {
@@ -130,7 +192,7 @@ const ws = connect((m) => {
       if (m.model !== model) { schema = null; load(m.model, m.kind); } else show('');
       break;
     case 'schema': schema = m; renderer?.setSchema(m); break;
-    case 'view': view = m; renderer?.setView(m); break;
+    case 'view': streamerView = m; applyView(); break;
     case 'offline': show(`${streamer.name} сейчас не в эфире`); break;
     case 'error': show(m.msg); break;
     case 'disconnected': show('Переподключение…'); break;

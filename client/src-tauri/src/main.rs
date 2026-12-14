@@ -51,6 +51,49 @@ fn zip_dir(root: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(w.finish()?.into_inner())
 }
 
+/// "Always on top" that also beats the taskbar. The taskbar is a topmost window too, and activating
+/// it lifts it above other topmost windows, so a foreground-change hook puts the overlay back on top
+/// at that moment (no polling). Off = a normal window, which the taskbar always covers.
+#[cfg(windows)]
+mod on_top {
+    use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    static OVERLAY: AtomicIsize = AtomicIsize::new(0); // overlay HWND while "on top" is on, else 0
+
+    fn place(h: isize, top: bool) {
+        let after = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe { SetWindowPos(h as HWND, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
+    }
+    pub fn set(h: isize, top: bool) {
+        OVERLAY.store(if top { h } else { 0 }, Relaxed);
+        place(h, top);
+    }
+    pub fn clear() {
+        OVERLAY.store(0, Relaxed); // the HWND value may be reused by another window later
+    }
+    unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+        let h = OVERLAY.load(Relaxed);
+        if h != 0 {
+            place(h, true);
+        }
+    }
+    /// Must run on the main thread: out-of-context events are delivered through its message loop.
+    pub fn install() {
+        unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT) };
+    }
+}
+
+#[tauri::command]
+fn set_on_top(window: tauri::WebviewWindow, on: bool) {
+    #[cfg(windows)]
+    if let Ok(h) = window.hwnd() {
+        on_top::set(h.0 as isize, on);
+    }
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -63,12 +106,15 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(stream::Streams::default())
-        .invoke_handler(tauri::generate_handler![read_model, stream::start_stream, stream::stop_stream])
+        .invoke_handler(tauri::generate_handler![read_model, set_on_top, stream::start_stream, stream::stop_stream])
         .setup(|app| {
+            #[cfg(windows)]
+            on_top::install();
             let show = MenuItem::with_id(app, "show", "Открыть Avatar Link", true, None::<&str>)?;
             let lock = MenuItem::with_id(app, "lock", "Закрепить / переместить аватар", true, None::<&str>)?;
+            let top = MenuItem::with_id(app, "top", "Аватар поверх окон: вкл / выкл", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &lock, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &lock, &top, &quit])?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Avatar Link")
@@ -78,6 +124,9 @@ fn main() {
                     "show" => show_main(app),
                     "lock" => {
                         let _ = app.emit_to("overlay", "overlay-toggle-lock", ());
+                    }
+                    "top" => {
+                        let _ = app.emit_to("overlay", "overlay-toggle-top", ());
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -91,13 +140,14 @@ fn main() {
             Ok(())
         })
         // Closing the main window keeps streaming/watching running from the tray.
-        .on_window_event(|w, e| {
-            if let WindowEvent::CloseRequested { api, .. } = e {
-                if w.label() == "main" {
-                    api.prevent_close();
-                    let _ = w.hide();
-                }
+        .on_window_event(|w, e| match e {
+            WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
+                api.prevent_close();
+                let _ = w.hide();
             }
+            #[cfg(windows)]
+            WindowEvent::Destroyed if w.label() == "overlay" => on_top::clear(),
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("failed to run Avatar Link");
