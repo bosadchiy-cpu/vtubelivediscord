@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+target/
+client/src-tauri/gen/
+release/
+.claude/
+client/public/live2dcubismcore.min.js

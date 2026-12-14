@@ -1,0 +1,94 @@
+// VRM renderer driven by VMC frames (see src-tauri/src/stream.rs for the wire format).
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+// VMC sends Unity HumanBodyBones names; VRM 1.0 renamed the thumb chain.
+const THUMB = { ThumbProximal: 'ThumbMetacarpal', ThumbIntermediate: 'ThumbProximal' };
+const boneName = (n) => {
+  const m = n.match(/^(Left|Right)(Thumb\w+)$/);
+  const s = m && THUMB[m[2]] ? m[1] + THUMB[m[2]] : n;
+  return s[0].toLowerCase() + s.slice(1);
+};
+// VRM 0.x preset blendshape names -> three-vrm (VRM 1.0) expression names.
+const PRESET = { a: 'aa', i: 'ih', u: 'ou', e: 'ee', o: 'oh', joy: 'happy', sorrow: 'sad', fun: 'relaxed', blink_l: 'blinkLeft', blink_r: 'blinkRight', lookup: 'lookUp', lookdown: 'lookDown', lookleft: 'lookLeft', lookright: 'lookRight' };
+
+export async function createVrm(canvas, bytes) {
+  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+  renderer.setClearColor(0x000000, 0);
+  const scene = new THREE.Scene();
+  const light = new THREE.DirectionalLight(0xffffff, Math.PI);
+  light.position.set(1, 1, 1);
+  scene.add(light, new THREE.AmbientLight(0xffffff, 0.6));
+
+  const loader = new GLTFLoader();
+  loader.register((p) => new VRMLoaderPlugin(p));
+  const gltf = await loader.parseAsync(bytes, '');
+  const vrm = gltf.userData.vrm;
+  if (!vrm) throw new Error('Файл не содержит VRM-модель');
+  VRMUtils.removeUnnecessaryVertices(gltf.scene);
+  VRMUtils.combineSkeletons(gltf.scene);
+  const v0 = vrm.meta.metaVersion === '0';
+  if (v0) VRMUtils.rotateVRM0(vrm);
+  vrm.lookAt = null; // eyes come from the stream, not from a look-at target
+  vrm.scene.traverse((o) => { o.frustumCulled = false; });
+  scene.add(vrm.scene);
+
+  // Unity is left-handed; VRM0 in three faces -Z before rotateVRM0 (mirror Z), VRM1 faces +Z (mirror X).
+  const conv = v0 ? (x, y, z, w) => [-x, -y, z, w] : (x, y, z, w) => [x, -y, -z, w];
+  const convP = v0 ? (x, y, z) => [x, y, -z] : (x, y, z) => [-x, y, z];
+
+  const camera = new THREE.PerspectiveCamera(20, 1, 0.1, 50);
+  const box = new THREE.Box3().setFromObject(vrm.scene);
+  const center = box.getCenter(new THREE.Vector3());
+  const height = box.max.y - box.min.y;
+
+  let bones = [], blends = [], ver = -1, hips = null;
+  const tv = new THREE.Vector3();
+  let hipsTarget = null;
+
+  return {
+    setSchema(s) {
+      ver = s.v;
+      bones = (s.bones ?? []).map((n) => ({ node: vrm.humanoid.getNormalizedBoneNode(boneName(n)), target: new THREE.Quaternion() }));
+      hips = vrm.humanoid.getNormalizedBoneNode('hips');
+      const has = (n) => vrm.expressionManager?.getExpression(n) && n;
+      blends = (s.blends ?? []).map((n) => ({ name: has(n) || has(PRESET[n.toLowerCase()]) || has(n.toLowerCase()), value: 0, target: 0 }));
+    },
+    frame(buf) {
+      const d = new DataView(buf);
+      if (d.getUint8(0) !== 1 || d.getUint8(1) !== ver) return;
+      hipsTarget = convP(d.getFloat32(2, true), d.getFloat32(6, true), d.getFloat32(10, true));
+      let o = 14;
+      for (const b of bones) {
+        const q = conv(d.getInt16(o, true) / 32767, d.getInt16(o + 2, true) / 32767, d.getInt16(o + 4, true) / 32767, d.getInt16(o + 6, true) / 32767);
+        b.target.set(...q).normalize();
+        o += 8;
+      }
+      for (const b of blends) b.target = d.getUint8(o++) / 255;
+    },
+    render(dt) {
+      // Exponential smoothing hides network jitter at any render rate.
+      const a = 1 - Math.exp(-dt * 25);
+      for (const b of bones) if (b.node) b.node.quaternion.slerp(b.target, a);
+      if (hips && hipsTarget) hips.position.lerp(tv.set(...hipsTarget), a);
+      for (const b of blends) if (b.name) vrm.expressionManager.setValue(b.name, (b.value += (b.target - b.value) * a));
+      vrm.update(dt);
+      renderer.render(scene, camera);
+    },
+    resize(w, h) {
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      const dist = (height * 0.55) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+      camera.position.set(center.x, center.y, center.z + dist);
+      camera.lookAt(center);
+      camera.updateProjectionMatrix();
+    },
+    dispose() {
+      VRMUtils.deepDispose(vrm.scene);
+      renderer.dispose();
+      renderer.forceContextLoss();
+    },
+  };
+}

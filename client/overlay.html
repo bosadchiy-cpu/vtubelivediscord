@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Avatar Link</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; user-select: none; font: 13px system-ui, 'Segoe UI', sans-serif; }
+    #stage { position: absolute; inset: 0; }
+    #stage canvas { width: 100%; height: 100%; display: block; }
+    #msg { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px;
+      background: rgba(15, 18, 24, .82); color: #dfe6ee; white-space: nowrap; pointer-events: none; }
+    #msg:empty { display: none; }
+    #frame { position: absolute; inset: 0; border: 2px dashed rgba(102, 192, 244, .9); border-radius: 10px; display: none; cursor: move;
+      background: rgba(102, 192, 244, .06); }
+    #hint { position: absolute; top: 50px; left: 0; right: 0; text-align: center; color: #fff; text-shadow: 0 1px 3px #000; font-size: 12px; pointer-events: none; }
+    .unlocked #frame { display: block; }
+
+    /* hover toolbar: shown while the cursor is over the window */
+    #bar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; padding: 3px;
+      border-radius: 999px; background: rgba(15, 18, 24, .88); box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
+      opacity: 0; pointer-events: none; transition: opacity .15s; }
+    .hover #bar, .unlocked #bar { opacity: 1; pointer-events: auto; }
+    #bar button { min-width: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 999px; background: none; color: #dfe6ee;
+      font: 600 15px system-ui, sans-serif; cursor: pointer; }
+    #bar button:hover { background: rgba(255, 255, 255, .12); }
+    #bar #pct { font-size: 12px; min-width: 48px; }
+    #bar #close:hover { background: #c1394c; }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+  <div id="frame"><div id="hint">Перетащите мышкой · колесо — размер · двойной клик — закрепить</div></div>
+  <div id="bar" role="toolbar" aria-label="Окно аватара">
+    <button id="minus" title="Уменьшить" aria-label="Уменьшить">−</button>
+    <button id="pct" title="Сбросить размер">100%</button>
+    <button id="plus" title="Увеличить" aria-label="Увеличить">+</button>
+    <button id="move" title="Переместить">✥</button>
+    <button id="close" title="Закрыть" aria-label="Закрыть">×</button>
+  </div>
+  <div id="msg"></div>
+  <script type="module" src="/src/overlay.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "name": "avatar-link-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.mjs"
+  },
+  "engines": { "node": ">=22.13" },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

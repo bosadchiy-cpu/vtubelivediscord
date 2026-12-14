@@ -1,0 +1,25 @@
+{
+  "name": "avatar-link",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "tauri": "tauri",
+    "postinstall": "node scripts/fetch-cubism-core.mjs"
+  },
+  "dependencies": {
+    "@pixiv/three-vrm": "^3.6.1",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "fflate": "^0.8.4",
+    "pixi-live2d-display": "^0.4.0",
+    "pixi.js": "^6.5.10",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "vite": "^8.4.3"
+  }
+}

@@ -1,0 +1,36 @@
+// Renderers are loaded on demand so each window only pays for the format it shows.
+export async function createRenderer(kind, canvas, bytes) {
+  if (kind === 'vrm') return (await import('./vrm.js')).createVrm(canvas, bytes);
+  if (kind === 'live2d') {
+    await loadCore(); // pixi-live2d-display checks for the global runtime at import time
+    return (await import('./live2d.js')).createLive2d(canvas, bytes);
+  }
+  throw new Error('Неизвестный формат модели');
+}
+
+/** Renders the model once in its rest pose and returns a PNG blob for the library card. */
+export async function makeThumb(kind, bytes) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 320; canvas.height = 400;
+  const r = await createRenderer(kind, canvas, bytes);
+  try {
+    r.resize(320, 400);
+    r.render(1 / 30);
+    r.render(1 / 30);
+    // toDataURL right after drawing, before the WebGL buffer is cleared.
+    return await (await fetch(canvas.toDataURL('image/png'))).blob();
+  } finally {
+    r.dispose();
+  }
+}
+
+function loadCore() {
+  if (window.Live2DCubismCore) return Promise.resolve();
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = '/live2dcubismcore.min.js';
+    s.onload = res;
+    s.onerror = () => rej(new Error('Не удалось загрузить Live2D Cubism Core'));
+    document.head.appendChild(s);
+  });
+}
