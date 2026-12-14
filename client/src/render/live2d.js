@@ -3,6 +3,7 @@
 import * as PIXI from 'pixi.js';
 import { Live2DModel, Cubism4ModelSettings } from 'pixi-live2d-display/cubism4';
 import { unzipSync, strFromU8 } from 'fflate';
+import { DEFAULT_VIEW } from './index.js';
 
 /** Turns the uploaded zip into a model3.json whose file references are blob: URLs. */
 function settingsFromZip(bytes, urls) {
@@ -47,6 +48,15 @@ export async function createLive2d(canvas, bytes) {
 
   const baseW = model.width, baseH = model.height;
   let params = [], ver = -1;
+  let view = DEFAULT_VIEW, size = [1, 1];
+  function layout() {
+    const [w, h] = size;
+    app.renderer.resize(w, h);
+    const s = h / (baseH * view.h);
+    model.scale.set(s);
+    // model.position is its top-left corner; put the chosen model point at the canvas centre
+    model.position.set(w / 2 - (baseW / 2 + view.cx * baseH) * s, h / 2 - (1 - view.cy) * baseH * s);
+  }
   im.on('afterMotionUpdate', () => {
     for (const p of params) if (p.index >= 0) core.setParameterValueByIndex(p.index, p.value);
   });
@@ -70,12 +80,8 @@ export async function createLive2d(canvas, bytes) {
       model.update(dt * 1000);
       app.renderer.render(app.stage);
     },
-    resize(w, h) {
-      app.renderer.resize(w, h);
-      const s = Math.min(w / baseW, h / baseH) * 0.95;
-      model.scale.set(s);
-      model.position.set((w - baseW * s) / 2, (h - baseH * s) / 2);
-    },
+    resize(w, h) { size = [w, h]; layout(); },
+    setView(v) { view = { ...DEFAULT_VIEW, ...v }; layout(); },
     dispose() {
       app.destroy(false, { children: true, texture: true, baseTexture: true });
       urls.forEach(URL.revokeObjectURL);

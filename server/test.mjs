@@ -51,11 +51,20 @@ await wb.next((m) => m.t === 'offline');
 wa.send(JSON.stringify({ t: 'live', model: hash }));
 assert.equal((await wb.next((m) => m.t === 'live')).kind, 'vrm');
 assert.equal((await wa.next((m) => m.t === 'viewers')).n, 1);
+wa.send(JSON.stringify({ t: 'view', cx: 0, cy: 0.8, h: 99 }));
+const view = await wb.next((m) => m.t === 'view');
+assert.deepEqual([view.cy, view.h], [0.8, 2], 'framing relayed and clamped');
 wa.send(JSON.stringify({ t: 'schema', v: 1, bones: ['Head'], blends: ['A'] }));
 assert.deepEqual((await wb.next((m) => m.t === 'schema')).bones, ['Head']);
 wa.send(Buffer.from([1, 2, 3]));
 assert.deepEqual([...(await wb.next(Buffer.isBuffer))], [1, 2, 3]);
 assert.equal((await api(b.token, 'GET', '/api/friends')).j[0].live, true);
+
+// A viewer joining later gets the current framing right away.
+const wc = await sock(b.token);
+wc.send(JSON.stringify({ t: 'watch', id: a.user.id }));
+assert.equal((await wc.next((m) => m.t === 'view')).cy, 0.8, 'late viewer gets framing');
+wc.close();
 
 // Unfriend cuts the stream and access.
 await api(b.token, 'DELETE', `/api/friends/${a.user.id}`);

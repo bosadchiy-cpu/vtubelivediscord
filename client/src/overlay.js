@@ -96,7 +96,7 @@ if (win) {
 }
 
 // ---------- stream ----------
-let renderer = null, model = null, schema = null, lastFrame = 0;
+let renderer = null, model = null, schema = null, view = null, lastFrame = 0;
 
 async function load(hash, kind) {
   model = hash;
@@ -113,6 +113,7 @@ async function load(hash, kind) {
     if (model !== hash) return r.dispose();
     renderer = r;
     renderer.resize(innerWidth, innerHeight);
+    if (view) renderer.setView(view);
     if (schema) renderer.setSchema(schema);
     show('');
   } catch (e) {
@@ -129,6 +130,7 @@ const ws = connect((m) => {
       if (m.model !== model) { schema = null; load(m.model, m.kind); } else show('');
       break;
     case 'schema': schema = m; renderer?.setSchema(m); break;
+    case 'view': view = m; renderer?.setView(m); break;
     case 'offline': show(`${streamer.name} сейчас не в эфире`); break;
     case 'error': show(m.msg); break;
     case 'disconnected': show('Переподключение…'); break;

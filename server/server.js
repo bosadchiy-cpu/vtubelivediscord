@@ -70,6 +70,7 @@ setInterval(() => { const now = Date.now(); for (const [k, h] of hits) if (now -
 const sockets = new Map();  // uid -> Set<ws>
 const lives = new Map();    // uid -> { ws, model, kind, schema }
 const watchers = new Map(); // streamer uid -> Set<ws>
+const views = new Map();    // streamer uid -> framing message (JSON), kept across stream restarts
 
 const sendTo = (uid, msg) => { const s = sockets.get(uid); if (s) for (const w of s) w.send(msg); };
 const notifyFriends = (uid) => { for (const f of friendIds(uid)) sendTo(f, '{"t":"friends"}'); };
@@ -328,6 +329,13 @@ wss.on('connection', (ws) => {
         for (const w of watchers.get(uid) ?? []) w.send(l.schema);
         return;
       }
+      case 'view': {
+        const n = (x, lo, hi, d) => (Number.isFinite(+x) ? Math.min(hi, Math.max(lo, +x)) : d);
+        const v = JSON.stringify({ t: 'view', cx: n(msg.cx, -1, 1, 0), cy: n(msg.cy, -0.5, 1.5, 0.5), h: n(msg.h, 0.1, 2, 1.1) });
+        views.set(uid, v);
+        for (const w of watchers.get(uid) ?? []) w.send(v);
+        return;
+      }
       case 'stop': return endLive(uid, ws);
       case 'watch': {
         const id = +msg.id;
@@ -339,6 +347,7 @@ wss.on('connection', (ws) => {
         const l = lives.get(id);
         ws.send(l ? JSON.stringify({ t: 'live', id, model: l.model, kind: l.kind }) : '{"t":"offline"}');
         if (l?.schema) ws.send(l.schema);
+        if (views.has(id)) ws.send(views.get(id));
         sendViewers(id);
         return;
       }

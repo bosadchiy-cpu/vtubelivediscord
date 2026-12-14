@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { DEFAULT_VIEW } from './index.js';
 
 // VMC sends Unity HumanBodyBones names; VRM 1.0 renamed the thumb chain.
 const THUMB = { ThumbProximal: 'ThumbMetacarpal', ThumbIntermediate: 'ThumbProximal' };
@@ -45,6 +46,17 @@ export async function createVrm(canvas, bytes) {
   const height = box.max.y - box.min.y;
 
   let bones = [], blends = [], ver = -1, hips = null;
+  let view = DEFAULT_VIEW, size = [1, 1];
+  function layout() {
+    const [w, h] = size;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    const target = new THREE.Vector3(center.x + view.cx * height, box.min.y + view.cy * height, center.z);
+    const dist = (height * view.h) / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+    camera.position.set(target.x, target.y, target.z + dist);
+    camera.lookAt(target);
+    camera.updateProjectionMatrix();
+  }
   const tv = new THREE.Vector3();
   let hipsTarget = null;
 
@@ -77,14 +89,8 @@ export async function createVrm(canvas, bytes) {
       vrm.update(dt);
       renderer.render(scene, camera);
     },
-    resize(w, h) {
-      renderer.setSize(w, h, false);
-      camera.aspect = w / h;
-      const dist = (height * 0.55) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-      camera.position.set(center.x, center.y, center.z + dist);
-      camera.lookAt(center);
-      camera.updateProjectionMatrix();
-    },
+    resize(w, h) { size = [w, h]; layout(); },
+    setView(v) { view = { ...DEFAULT_VIEW, ...v }; layout(); },
     dispose() {
       VRMUtils.deepDispose(vrm.scene);
       renderer.dispose();

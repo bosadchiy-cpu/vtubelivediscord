@@ -1,4 +1,8 @@
 // Renderers are loaded on demand so each window only pays for the format it shows.
+
+/** Framing chosen by the streamer: the model point at the window centre (cx, cy) and the visible
+ * height (h), all in fractions of the model's height; cy is measured up from the feet. */
+export const DEFAULT_VIEW = { cx: 0, cy: 0.5, h: 1.1 };
 export async function createRenderer(kind, canvas, bytes) {
   if (kind === 'vrm') return (await import('./vrm.js')).createVrm(canvas, bytes);
   if (kind === 'live2d') {

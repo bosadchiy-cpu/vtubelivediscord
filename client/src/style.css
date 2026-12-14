@@ -116,6 +116,17 @@ details .input { margin-top: 8px; }
 .status { display: flex; align-items: center; gap: 8px; }
 .viewers { margin-left: auto; color: var(--muted); }
 
+/* framing */
+.framing { display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }
+.preview { width: 240px; height: 320px; flex: none; border-radius: 12px; overflow: hidden; cursor: grab; touch-action: none;
+  display: grid; place-items: center; outline: 2px solid var(--accent); outline-offset: 2px;
+  background: repeating-conic-gradient(#1b2130 0 25%, #222a3a 0 50%) 0 0 / 20px 20px; }
+.preview:active { cursor: grabbing; }
+.preview canvas { width: 100%; height: 100%; display: block; }
+.framing-ctl { flex: 1; min-width: 240px; max-width: 420px; }
+.presets { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+
 /* settings modal */
 .modal { position: fixed; inset: 0; background: #000a; display: grid; place-items: center; z-index: 10; }
 .modal .panel { width: 420px; }

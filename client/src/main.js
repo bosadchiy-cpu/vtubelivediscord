@@ -2,8 +2,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen, emitTo } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { api, upload, connect, session, thumbUrl, fmtSize } from './api.js';
-import { makeThumb } from './render/index.js';
+import { api, upload, connect, session, thumbUrl, fmtSize, getModel } from './api.js';
+import { makeThumb, createRenderer, DEFAULT_VIEW } from './render/index.js';
 
 // ---------- tiny DOM helper (textContent only: user data never becomes HTML) ----------
 function h(tag, props = {}, ...kids) {
@@ -114,7 +114,10 @@ async function loadModels() {
 
 function boot() {
   ws?.close();
-  ws = connect((m) => { if (m.t === 'friends' || m.t === 'ready') loadFriends().catch(() => {}); });
+  ws = connect((m) => {
+    if (m.t === 'friends' || m.t === 'ready') loadFriends().catch(() => {});
+    if (m.t === 'ready') sendView(); // the server keeps framing in memory only
+  });
   loadFriends().catch((e) => toast(e.message, { error: true }));
   loadModels().catch(() => {});
   render();
@@ -237,11 +240,101 @@ function pageLibrary() {
 
 const STATUS = { live: ['live', 'В эфире'], waiting: ['warn', ''], auth: ['warn', ''], connecting: ['warn', ''], error: ['', ''], stopped: ['', 'Эфир выключен'] };
 
+// ---------- framing: what the friend sees ----------
+const PW = 240, PH = 320; // same 3:4 aspect as the friend's overlay window, so the preview is exact
+const PRESETS = [['Во весь рост', DEFAULT_VIEW], ['По пояс', { cx: 0, cy: 0.7, h: 0.65 }], ['Плечи', { cx: 0, cy: 0.82, h: 0.38 }], ['Лицо', { cx: 0, cy: 0.9, h: 0.2 }]];
+const selModel = () => S.models.find((m) => m.hash === localStorage.streamModel) ?? S.models[0];
+function viewOf(hash) {
+  try { return { ...DEFAULT_VIEW, ...JSON.parse(localStorage['view:' + hash]) }; } catch { return { ...DEFAULT_VIEW }; }
+}
+// The zoom slider is logarithmic and inverted: right = bigger avatar = smaller visible height.
+const zoomToUi = (h) => Math.round((100 * Math.log(h / 2)) / Math.log(0.05));
+const zoomFromUi = (u) => 2 * 0.05 ** (u / 100);
+const SLIDERS = [
+  ['h', 'Масштаб', 0, 100, 1, zoomToUi, zoomFromUi],
+  ['cy', 'Высота кадра', -0.5, 1.5, 0.01, (x) => x, (x) => x],
+  ['cx', 'Влево / вправо', -1, 1, 0.01, (x) => x, (x) => x],
+];
+
+let viewTimer = null;
+function sendView() {
+  if (viewTimer) return; // throttle: dragging fires dozens of changes per second
+  viewTimer = setTimeout(() => {
+    viewTimer = null;
+    const m = selModel();
+    if (m) ws?.send({ t: 'view', ...viewOf(m.hash) });
+  }, 100);
+}
+
+function setView(v) {
+  const m = selModel();
+  if (!m) return;
+  const c = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+  v = { cx: c(v.cx, -1, 1), cy: c(v.cy, -0.5, 1.5), h: c(v.h, 0.1, 2) };
+  localStorage['view:' + m.hash] = JSON.stringify(v);
+  if (preview.r) { preview.r.setView(v); preview.r.render(0); }
+  for (const [k, , , , , toUi] of SLIDERS) { const i = document.getElementById('view-' + k); if (i) i.value = toUi(v[k]); }
+  sendView();
+}
+
+// One persistent preview: render() rebuilds the page, but this node (and its WebGL context) is reused.
+const preview = { hash: null, r: null, el: h('div.preview', { title: 'Тяните мышкой, колесо — масштаб' }) };
+let drag = null;
+preview.el.addEventListener('pointerdown', (e) => {
+  drag = { x: e.clientX, y: e.clientY, v: viewOf(selModel().hash) };
+  preview.el.setPointerCapture(e.pointerId);
+});
+preview.el.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const k = drag.v.h / PH; // model heights per pixel
+  setView({ ...drag.v, cx: drag.v.cx - (e.clientX - drag.x) * k, cy: drag.v.cy + (e.clientY - drag.y) * k });
+});
+preview.el.addEventListener('pointerup', () => { drag = null; });
+preview.el.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const v = viewOf(selModel().hash);
+  setView({ ...v, h: v.h * (e.deltaY < 0 ? 1 / 1.1 : 1.1) });
+}, { passive: false });
+
+async function showPreview(m) {
+  if (preview.hash === m.hash) return;
+  preview.hash = m.hash;
+  preview.r?.dispose();
+  preview.r = null;
+  preview.el.replaceChildren(h('span.muted', {}, 'Загрузка…'));
+  try {
+    const bytes = await getModel(m.hash);
+    if (preview.hash !== m.hash) return;
+    const canvas = h('canvas');
+    const r = await createRenderer(m.kind, canvas, bytes);
+    if (preview.hash !== m.hash) return r.dispose();
+    preview.el.replaceChildren(canvas);
+    r.resize(PW, PH);
+    r.setView(viewOf(m.hash));
+    r.render(0);
+    preview.r = r;
+  } catch {
+    if (preview.hash === m.hash) preview.el.replaceChildren(h('span.muted', {}, 'Не удалось показать модель'));
+  }
+}
+
+function framingPanel(m) {
+  showPreview(m);
+  const v = viewOf(m.hash);
+  return h('div.framing', {},
+    preview.el,
+    h('div.framing-ctl', {},
+      h('div.presets', {}, PRESETS.map(([name, pv]) => h('button.btn', { onclick: () => setView(pv) }, name))),
+      SLIDERS.map(([k, label, min, max, step, toUi, fromUi]) => h('label.field', {}, h('span.muted', {}, label),
+        h('input', { type: 'range', id: 'view-' + k, min, max, step, value: toUi(v[k]), oninput: (e) => setView({ ...viewOf(m.hash), [k]: fromUi(+e.target.value) }) }))),
+      h('p.muted', { style: 'font-size:12px' }, 'Тяните превью мышкой, колесо — масштаб. Рамка — это окно друга: что за ней, он не увидит. Меняется сразу, даже во время эфира.')));
+}
+
 function pageStream() {
   if (!S.models.length) {
     return [h('h1', {}, 'Эфир'), h('div.empty', { style: 'margin-top:24px' }, h('b', {}, 'Нет моделей'), 'Сначала добавьте модель в библиотеку.', h('div', { style: 'margin-top:14px' }, h('button.btn.primary', { onclick: () => go('library') }, 'Открыть библиотеку')))];
   }
-  const sel = S.models.find((m) => m.hash === localStorage.streamModel) ?? S.models[0];
+  const sel = selModel();
   const st = S.stream;
   const port = h('input.input', { type: 'number', min: 1024, max: 65535, value: localStorage.vmcPort || 39539, style: 'width:110px', disabled: st.on, onchange: (e) => { localStorage.vmcPort = e.target.value; } });
   const source = sel.kind === 'vrm'
@@ -260,8 +353,10 @@ function pageStream() {
     h('h2', {}, 'Модель'),
     h('div.picks', {}, S.models.map((m) => h('div.card.pick', {
       class: m.hash === sel.hash ? 'on' : '', role: 'radio', 'aria-checked': String(m.hash === sel.hash), tabIndex: 0,
-      onclick: () => { if (!st.on) { localStorage.streamModel = m.hash; render(); } },
+      onclick: () => { if (!st.on) { localStorage.streamModel = m.hash; render(); sendView(); } },
     }, thumb(m), badge(m), h('div.info', {}, h('b', {}, m.name))))),
+    h('h2', {}, 'Что видит друг'),
+    framingPanel(sel),
     h('h2', {}, 'Трекинг'),
     h('div.panel', {}, source),
     h('div.golive', {},
@@ -277,6 +372,7 @@ async function startStream(m, vmcPort) {
   if (!isTauri()) throw new Error('Эфир работает только в приложении');
   if (m.kind === 'vrm' && !(vmcPort >= 1024 && vmcPort <= 65535)) throw new Error('Порт должен быть от 1024 до 65535');
   Object.assign(S.stream, { on: true, state: 'connecting', msg: 'Подключение…', viewers: 0 });
+  sendView();
   S.stream.gen = await invoke('start_stream', { cfg: { server: session.server, token: session.token, model: m.hash, kind: m.kind, vmcPort } });
   render();
 }
