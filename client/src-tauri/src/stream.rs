@@ -84,9 +84,16 @@ fn e2s<E: std::fmt::Display>(e: E) -> String {
 }
 
 fn run(cx: Ctx, cfg: StreamCfg, stop: Arc<AtomicBool>) {
+    // wss:// needs a process-wide TLS backend; a second install is a harmless no-op.
+    #[allow(deprecated)] // only flags missing post-quantum key exchange
+    let _ = rustls::crypto::ring::default_provider().install_default();
     while !stop.load(Relaxed) {
         cx.status("connecting", "Подключение…");
-        let r = if cfg.kind == "vrm" { session_vmc(&cx, &cfg, &stop) } else { session_vts(&cx, &cfg, &stop) };
+        // A bug in a session must show up as an error in the UI, never take the app down.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if cfg.kind == "vrm" { session_vmc(&cx, &cfg, &stop) } else { session_vts(&cx, &cfg, &stop) }
+        }))
+        .unwrap_or_else(|_| Err("Внутренняя ошибка эфира, попробуйте ещё раз".into()));
         if let Err(e) = r {
             cx.status("error", &e);
             // Retry after a pause; stop() interrupts the wait.
@@ -421,6 +428,18 @@ mod tests {
         assert_eq!(f[22], 128);
         v.apply(&bone("Head", [0., 0., 0., 1.]));
         assert_eq!(serde_json::from_str::<Value>(&v.take_schema().unwrap()).unwrap()["v"], 2);
+    }
+
+    /// TLS handshake + WebSocket upgrade against a real https server with a bad token:
+    /// must come back as an error, not a panic. AL_TLS_SERVER=https://...
+    #[test]
+    #[ignore]
+    fn wss_connect_does_not_panic() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cfg = StreamCfg { server: std::env::var("AL_TLS_SERVER").unwrap(), token: "invalid".into(), model: String::new(), kind: "vrm".into(), vmc_port: 0 };
+        let e = connect_server(&cfg).err().expect("bad token must be rejected");
+        assert!(e.contains("войдите заново"), "unexpected error: {e}");
     }
 
     /// Full path against a running server: UDP VMC in -> server -> a friend's socket receives frames.

@@ -14,10 +14,11 @@ serde_json = "1"
 rosc = "0.11"
 tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# tungstenite pulls rustls without a crypto backend; ring builds with plain MSVC (no cmake/nasm).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 opt-level = 3
 strip = true
-panic = "abort"
