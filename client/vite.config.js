@@ -6,7 +6,7 @@ export default defineConfig({
   build: {
     target: 'es2022',
     chunkSizeWarningLimit: 1000, // renderers are lazy chunks loaded from disk, size is fine
-    rollupOptions: { input: { main: 'index.html', overlay: 'overlay.html' } },
+    rollupOptions: { input: { main: 'index.html', overlay: 'overlay.html', obs: 'obs.html' } },
   },
 });
 

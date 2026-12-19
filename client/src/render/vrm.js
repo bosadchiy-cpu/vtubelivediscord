@@ -51,6 +51,9 @@ export async function createVrm(canvas, bytes) {
     poses: poses.filter(resolve).length,
     gaze: complete ? 'EyeLook' : canApply ? (applier.constructor.type === 'bone' ? 'кости глаз' : 'VRM LookAt') : 'ограничен',
   };
+  // Wide-open eyes: scale the eye bones (they carry iris and highlight) so the pupils look smaller.
+  const eyeNodes = ['leftEye', 'rightEye'].map((k) => vrm.humanoid.getRawBoneNode(k)).filter(Boolean);
+  let wide = [];
   let route = 'none';
   const values = Object.fromEntries(gazeKeys.map((k) => [k, 0]));
   const canonical = new Map(gazeKeys.map((k) => [k.toLowerCase(), k]));
@@ -88,6 +91,7 @@ export async function createVrm(canvas, bytes) {
       for (const b of blends) if (b.name) vrm.expressionManager.setValue(b.name, 0);
       if (route === 'lookAt') applier.applyYawPitch(0, 0);
       for (const b of bones) if (b.eye && b.node) b.node.quaternion.identity();
+      for (const n of eyeNodes) n.scale.setScalar(1);
       for (const k of gazeKeys) values[k] = 0;
       route = gazeRoute(s.bones ?? [], s.blends ?? [], complete, canApply);
       ver = s.v;
@@ -98,6 +102,7 @@ export async function createVrm(canvas, bytes) {
         key: route === 'lookAt' && canonical.get(n.toLowerCase()),
         value: 0, target: 0,
       }));
+      wide = ['EyeWideLeft', 'EyeWideRight'].map((n) => blends[(s.blends ?? []).indexOf(n)]);
     },
     frame(buf) {
       const d = new DataView(buf);
@@ -123,6 +128,7 @@ export async function createVrm(canvas, bytes) {
         if (b.key) values[b.key] = b.value;
       }
       if (route === 'lookAt') applyGaze(applier, values);
+      if (eyeNodes.length === 2) eyeNodes.forEach((n, i) => n.scale.setScalar(1 - 0.22 * (wide[i]?.value ?? 0)));
       vrm.update(dt);
       renderer.render(scene, camera);
     },

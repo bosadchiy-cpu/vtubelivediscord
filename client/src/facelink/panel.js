@@ -1,6 +1,8 @@
 // «Трекинг» page: built once and re-attached on every app render, so live meters and the WebGL
 // preview keep their state; updates touch only the affected nodes.
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { emitTo, listen } from '@tauri-apps/api/event';
+import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { h } from '../dom.js';
 import { getModel } from '../api.js';
@@ -10,7 +12,9 @@ import * as FL from './index.js';
 
 const SLIDERS = [
   ['smooth', 'Сглаживание', 100, 'Больше — плавнее, но с задержкой'],
-  ['brows', 'Брови: амплитуда', 100, 'Меньше — брови спокойнее'],
+  ['brows', 'Брови: усиление', 200, '100% — как на лице; больше — заметнее, меньше — спокойнее'],
+  ['expr', 'Мимика: усиление', 200, 'Рот, щёки, глаза. 100% — как на лице, больше — заметнее'],
+  ['auto', 'Авто-эмоции по сочетаниям', 100, 'Улыбка с прищуром → радость, нахмуренность → злость и т. д. 0% — выключено'],
   ['jaw', 'Порог открытия рта', 35, 'Если рот приоткрывается в тишине — увеличьте'],
   ['head', 'Движение головы', 100, ''],
   ['eyes', 'Движение глаз', 100, ''],
@@ -128,8 +132,32 @@ function setMeters(u) {
   }
 }
 
+// ---------- OBS window: the same frames, 30 per second ----------
+let obsOpen = false, obsSent = 0;
+async function openObs() {
+  if (!isTauri()) return ctx.toast('Окно для OBS работает только в приложении', { error: true });
+  const existing = await WebviewWindow.getByLabel('obs');
+  if (existing) return existing.setFocus();
+  const m = ctx.selModel();
+  const src = preview.local ? 'file=' + encodeURIComponent(preview.local) : m?.kind === 'vrm' ? 'hash=' + m.hash : null;
+  if (!src) return ctx.toast('Сначала откройте VRM-модель в превью', { error: true });
+  const w = new WebviewWindow('obs', { url: 'obs.html?' + src, title: 'Avatar Link — OBS', width: 540, height: 720, resizable: true });
+  obsOpen = true;
+  w.once('tauri://destroyed', () => { obsOpen = false; });
+  w.once('tauri://error', (e) => { obsOpen = false; ctx.toast('Не удалось открыть окно: ' + e.payload, { error: true }); });
+}
+
+if (isTauri()) {
+  listen('obs-ready', () => { obsOpen = true; });
+  listen('obs-closed', () => { obsOpen = false; });
+}
+
 FL.subscribe((e) => {
-  if (e.frame) return drawPreview(e.frame);
+  if (e.frame) {
+    const now = performance.now();
+    if (obsOpen && now - obsSent >= 33) { obsSent = now; emitTo('obs', 'obs-frame', e.frame).catch(() => {}); }
+    return drawPreview(e.frame);
+  }
   if (!root) return;
   if (e.ui) {
     setMeters(e.ui);
@@ -223,7 +251,8 @@ function build() {
                 const path = await open({ multiple: false, filters: [{ name: 'VRM', extensions: ['vrm'] }] });
                 if (path) { preview.key = null; preview.local = path; localStorage.previewVrm = path; showPreview(); }
               } }, 'Проверить VRM с диска'),
-              h('span.muted', { style: 'font-size:12px' }, 'Файл не загружается на сервер'))),
+              h('span.muted', { style: 'font-size:12px' }, 'Файл не загружается на сервер'),
+              h('button.btn', { onclick: openObs, title: 'Окно с аватаром на зелёном фоне: в OBS добавьте «Захват окна» и фильтр «Хромакей»' }, 'Окно для OBS'))),
           ui.profile, ui.returnModel, ui.msg),
         h('h2', {}, 'Сигналы'),
         h('div.panel', {}, meters)),

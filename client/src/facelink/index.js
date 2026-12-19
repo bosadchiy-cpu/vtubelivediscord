@@ -11,6 +11,8 @@ function loadPrefs() {
   catch { return { ...defaults, toLink: true, toVsf: false, device: '', fps: 30 }; }
 }
 export const prefs = loadPrefs();
+// 1.0.6: brow amplitude became a gain (100% = the face's own range), so old cap-style values reset once.
+if (!prefs.browGain) { prefs.brows = defaults.brows; prefs.browGain = true; try { localStorage.facelink = JSON.stringify(prefs); } catch {} }
 export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); worker?.postMessage({ t: 'settings', options: prefs }); };
 
 // mode: 'off' | 'loading' | 'camera' | 'demo'
