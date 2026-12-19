@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::ErrorKind,
-    net::{TcpStream, UdpSocket},
+    net::{SocketAddr, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -237,6 +237,15 @@ impl Vmc {
             _ => {}
         }
     }
+    /// A new sender took over: forget the bones and shapes the old one left behind (its stale
+    /// hips, fingers or expressions would otherwise keep going out at their last values).
+    fn reset(&mut self) {
+        *self = Vmc { ver: self.ver, ..Vmc::default() };
+    }
+    /// The sender went quiet: relax every expression instead of freezing mid-word.
+    fn relax(&mut self) {
+        self.bval.iter_mut().for_each(|v| *v = 0.);
+    }
     fn take_schema(&mut self) -> Option<String> {
         if !self.dirty {
             return None;
@@ -257,6 +266,37 @@ impl Vmc {
     }
 }
 
+/// Tracks who sends VMC to the port: two programs at once (e.g. VSeeFace and the built-in webcam
+/// tracker) make the avatar jitter; one replacing the other must not inherit its leftovers.
+#[derive(Default)]
+struct Sources {
+    last: Option<(SocketAddr, Instant)>,
+    conflict_at: Option<Instant>,
+}
+#[derive(Debug, PartialEq)]
+enum Source {
+    Same,
+    /// A different sender after a pause: the source was switched.
+    Switched,
+    /// Two senders interleaving; reported once until it settles.
+    Conflict,
+}
+impl Sources {
+    fn packet(&mut self, from: SocketAddr, now: Instant) -> Source {
+        match self.last.replace((from, now)) {
+            Some((a, t)) if a != from && now - t < Duration::from_millis(500) => {
+                if self.conflict_at.replace(now).is_none() { Source::Conflict } else { Source::Same }
+            }
+            Some((a, _)) if a != from => Source::Switched,
+            _ => Source::Same,
+        }
+    }
+    /// Returns true when the packets have come from one place again for 3 s.
+    fn settled(&mut self, now: Instant) -> bool {
+        self.conflict_at.take_if(|t| now - *t > Duration::from_secs(3)).is_some()
+    }
+}
+
 fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
     let sock = UdpSocket::bind(("127.0.0.1", cfg.vmc_port))
         .map_err(|e| format!("Порт {} занят другой программой: {e}", cfg.vmc_port))?;
@@ -266,17 +306,26 @@ fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
     let mut next = Instant::now() + TICK;
     let mut last_data: Option<Instant> = None;
     let mut live = false;
-    cx.status("waiting", &format!("Ждём данные VMC на порту {} — включите отправку в VSeeFace", cfg.vmc_port));
+    let mut sources = Sources::default();
+    cx.status("waiting", &format!("Ждём данные VMC на порту {} — включите отправку в VSeeFace или веб-камеру на странице «Трекинг»", cfg.vmc_port));
     while !stop.load(Relaxed) {
         let now = Instant::now();
         if now < next {
             // Block on UDP until the next tick: zero CPU while idle.
             let _ = sock.set_read_timeout(Some((next - now).max(Duration::from_millis(1))));
-            if let Ok(n) = sock.recv(&mut buf) {
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 if let Ok((_, p)) = rosc::decoder::decode_udp(&buf[..n]) {
+                    match sources.packet(from, Instant::now()) {
+                        Source::Switched => st.reset(),
+                        Source::Conflict => {
+                            live = false;
+                            cx.status("conflict", &format!("На порт {} шлют две программы сразу — оставьте одну: VSeeFace или веб-камеру Avatar Link", cfg.vmc_port));
+                        }
+                        Source::Same => {}
+                    }
                     st.apply(&p);
                     last_data = Some(Instant::now());
-                    if !live {
+                    if !live && sources.conflict_at.is_none() {
                         live = true;
                         cx.status("live", "В эфире");
                     }
@@ -289,9 +338,14 @@ fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
             finish(ws);
             return Err(e);
         }
+        if sources.settled(now) {
+            live = true;
+            cx.status("live", "В эфире");
+        }
         if live && last_data.is_some_and(|t| now - t > Duration::from_secs(2)) {
             live = false;
-            cx.status("waiting", "Нет данных от VSeeFace — проверьте отправку VMC");
+            st.relax();
+            cx.status("waiting", "Нет данных VMC — проверьте VSeeFace или трекинг с веб-камеры");
         }
         if let Some(s) = st.take_schema() {
             ws.send(Message::text(s)).map_err(e2s)?;
@@ -409,6 +463,64 @@ mod tests {
         let mut args = vec![OscType::String(n.into()), OscType::Float(0.), OscType::Float(1.), OscType::Float(0.)];
         args.extend(q.map(OscType::Float));
         OscPacket::Message(OscMessage { addr: "/VMC/Ext/Bone/Pos".into(), args })
+    }
+
+    /// Webcam tracker -> loopback UDP -> this receiver: the same path the app uses without VSeeFace.
+    #[test]
+    fn webcam_tracker_frames_reach_the_stream_packer() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let names = ["JawOpen", "EyeBlinkLeft", "JoyFull"];
+        // Same JSON shape the webview sends to the vmc_send command.
+        let frame = serde_json::from_value(json!({
+            "angles": [0.1, 0.4, 0.0],
+            "blends": names.iter().map(|n| json!([n, 0.5])).collect::<Vec<_>>(),
+            "arms": true, "reverseArms": false
+        }))
+        .unwrap();
+        crate::facelink::vmc_send(frame, 0.1, vec![(port, true)]).unwrap();
+        let (mut v, mut buf) = (Vmc::default(), [0u8; 2048]);
+        while v.bval.len() < names.len() {
+            let n = rx.recv(&mut buf).expect("datagram");
+            v.apply(&rosc::decoder::decode_udp(&buf[..n]).unwrap().1);
+        }
+        assert_eq!(v.bones, ["RightUpperArm", "LeftUpperArm", "Neck", "Head"]);
+        assert_eq!(v.blends, names);
+        assert_eq!(v.hips, [0.0; 3], "no hips: viewers keep the model's rest height");
+        assert_eq!(v.bval[0], 0.5);
+        assert_eq!(v.pack().len(), 2 + 12 + 4 * 8 + names.len());
+    }
+
+    #[test]
+    fn two_vmc_senders_are_reported_once_and_clear() {
+        let (a, b): (SocketAddr, SocketAddr) = ("127.0.0.1:50000".parse().unwrap(), "127.0.0.1:50001".parse().unwrap());
+        let t0 = Instant::now();
+        let mut s = Sources::default();
+        assert_eq!(s.packet(a, t0), Source::Same);
+        assert_eq!(s.packet(a, t0 + Duration::from_millis(30)), Source::Same, "one sender is fine");
+        assert_eq!(s.packet(b, t0 + Duration::from_millis(40)), Source::Conflict, "second sender starts a conflict");
+        assert_eq!(s.packet(a, t0 + Duration::from_millis(50)), Source::Same, "reported once");
+        assert!(!s.settled(t0 + Duration::from_secs(1)));
+        assert!(s.settled(t0 + Duration::from_secs(4)), "clears after 3 s from one place");
+        assert_eq!(s.packet(b, t0 + Duration::from_secs(5)), Source::Switched, "a switch after a pause is not a conflict");
+    }
+
+    #[test]
+    fn switching_source_drops_old_channels_and_silence_relaxes_the_face() {
+        let msg = |addr: &str, args: Vec<OscType>| OscPacket::Message(OscMessage { addr: addr.into(), args });
+        let mut v = Vmc::default();
+        v.apply(&bone("Hips", [0., 0., 0., 1.]));
+        v.apply(&msg("/VMC/Ext/Blend/Val", vec![OscType::String("Joy".into()), OscType::Float(0.8)]));
+        let old = serde_json::from_str::<Value>(&v.take_schema().unwrap()).unwrap()["v"].as_u64().unwrap();
+        v.relax();
+        assert_eq!(v.bval, [0.0], "silence relaxes expressions");
+        v.reset();
+        v.apply(&bone("Head", [0., 0., 0., 1.]));
+        let s: Value = serde_json::from_str(&v.take_schema().unwrap()).unwrap();
+        assert_eq!(s["bones"], json!(["Head"]), "VSeeFace leftovers are gone");
+        assert_eq!(s["blends"], json!([]));
+        assert!(s["v"].as_u64().unwrap() > old, "a new schema version, so viewers remap");
     }
 
     #[test]

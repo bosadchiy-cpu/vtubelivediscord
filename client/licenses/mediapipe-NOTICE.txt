@@ -1,0 +1,9 @@
+Face Link, local VMC companion.
+MediaPipe Tasks Vision 0.10.22-rc.20250304 and Face Landmarker, Google LLC. Apache License 2.0.
+https://github.com/google-ai-edge/mediapipe
+https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
+The browser worker bundles MediaPipe Tasks Vision using esbuild. The .task model and WASM binaries are unmodified.
+ws 8.23.4, MIT. See ws.txt.
+The Windows portable archive includes the official Node.js v24.22.3 Windows x64 runtime with its own LICENSE file.
+Node binary SHA256 86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6
+https://nodejs.org/dist/v24.22.3/SHASUMS256.txt

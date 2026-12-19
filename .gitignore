@@ -6,3 +6,5 @@ client/src-tauri/gen/
 release/
 .claude/
 client/public/live2dcubismcore.min.js
+client/dev/
+client/public/facelink/

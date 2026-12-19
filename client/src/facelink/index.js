@@ -1,0 +1,188 @@
+// Built-in webcam tracking (Face Link). The camera image never leaves this process: frames go to the
+// worker, and only head angles + expression weights reach Rust, which sends them as VMC over loopback UDP.
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { defaults } from './motion.js';
+
+export const VSF_PORT = 39540;
+export const linkPort = () => +localStorage.vmcPort || 39539;
+
+function loadPrefs() {
+  try { return { ...defaults, toLink: true, toVsf: false, device: '', ...JSON.parse(localStorage.facelink || '{}') }; }
+  catch { return { ...defaults, toLink: true, toVsf: false, device: '' }; }
+}
+export const prefs = loadPrefs();
+export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); worker?.postMessage({ t: 'settings', options: prefs }); };
+
+// mode: 'off' | 'loading' | 'camera' | 'demo'
+export const state = { mode: 'off', pose: '', fps: 0, ui: null, error: '', poses: [] };
+const listeners = new Set();
+export const subscribe = (fn) => (listeners.add(fn), () => listeners.delete(fn));
+const emit = (what) => listeners.forEach((fn) => fn(what));
+
+let worker = null, stream = null, reader = null, runId = 0, busy = false, prevSubmit = -1, frames = 0, stamp = 0, sendFailed = false;
+
+/** Ports the frames go to, or an error text when the choice cannot work. */
+export function targets() {
+  const out = [];
+  if (prefs.toLink) out.push([linkPort(), true]);
+  if (prefs.toVsf) out.push([VSF_PORT, false]);
+  if (prefs.toLink && prefs.toVsf && linkPort() === VSF_PORT)
+    return { error: `Порт приёма Avatar Link совпадает с портом VSeeFace (${VSF_PORT}). Смените его на странице «Эфир».` };
+  return { list: out };
+}
+
+function onOut(out, time) {
+  emit({ frame: out });
+  const t = targets();
+  if (t.error && state.error !== t.error) { state.error = t.error; emit({ status: true }); }
+  if (t.error || !t.list.length || !isTauri()) return;
+  invoke('vmc_send', { frame: { angles: out.angles, blends: Object.entries(out.blends), arms: out.arms, reverseArms: out.reverseArms }, time, targets: t.list })
+    .then(() => { sendFailed = false; })
+    .catch((e) => { if (!sendFailed) { sendFailed = true; state.error = 'Не удалось отправить VMC: ' + e; emit({ status: true }); } });
+}
+
+function spawn() {
+  const id = runId;
+  worker = new Worker('/facelink/tracker.js'); // classic worker, see scripts/facelink-assets.mjs
+  worker.onerror = (e) => fail(id, 'Трекер не запустился: ' + (e.message || 'ошибка загрузки'));
+  worker.onmessage = ({ data: d }) => {
+    if (id !== runId) return;
+    if (d.error) return fail(id, 'Ошибка трекера: ' + d.error);
+    if (d.out) return onOut(d.out, d.time);
+    if (d.ui) { state.ui = d.ui; return emit({ ui: d.ui }); }
+    if (d.demoEnd) return stop('Тест завершён. Если аватар двигался, вывод настроен.');
+    if (d.ready) {
+      state.poses = d.poses;
+      state.mode = 'camera';
+      worker.postMessage({ t: 'start', options: prefs });
+      stamp = performance.now();
+      frames = 0;
+      emit({ status: true });
+      read(id).catch((e) => fail(id, 'Камера остановилась: ' + e));
+      return;
+    }
+    if (d.done) {
+      busy = false;
+      frames++;
+      const now = performance.now();
+      if (now - stamp >= 1000) { state.fps = Math.round((frames * 1000) / (now - stamp)); stamp = now; frames = 0; emit({ fps: state.fps }); }
+    }
+  };
+}
+
+function fail(id, text) {
+  if (id === runId) stop(text, true);
+}
+
+export function stop(message = '', isError = false) {
+  if (worker) {
+    // Forward the worker's final neutral frame before letting go of it, so VSeeFace and viewers
+    // don't freeze on the last pose and expression.
+    const w = worker;
+    w.onmessage = ({ data: d }) => { if (d.out) onOut(d.out, d.time); };
+    w.postMessage({ t: 'stop' });
+    setTimeout(() => w.terminate(), 300);
+  }
+  runId++;
+  reader?.cancel().catch(() => {});
+  reader = null;
+  worker = null;
+  stream?.getTracks().forEach((t) => t.stop()); // releases the camera
+  stream = null;
+  busy = false;
+  Object.assign(state, { mode: 'off', pose: '', fps: 0, ui: null, error: isError ? message : '', info: isError ? '' : message });
+  emit({ status: true });
+}
+
+// 30 FPS max, one frame in flight: the worker never queues stale frames.
+function submit(image, id) {
+  if (id !== runId || !worker || busy || performance.now() - prevSubmit < 29) return image.close();
+  busy = true;
+  prevSubmit = performance.now();
+  worker.postMessage({ t: 'image', image }, [image]);
+}
+
+// MediaStreamTrackProcessor is promise-driven, so it keeps reading frames while the window is hidden.
+async function read(id) {
+  const track = stream.getVideoTracks()[0];
+  const input = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable.getReader();
+  reader = input;
+  while (id === runId) {
+    const { done, value } = await input.read();
+    if (done) break;
+    submit(value, id);
+  }
+}
+
+export async function cameras() {
+  const list = await navigator.mediaDevices.enumerateDevices();
+  return list.filter((d) => d.kind === 'videoinput' && d.deviceId).map((d, i) => ({ id: d.deviceId, label: d.label || 'Камера ' + (i + 1) }));
+}
+
+export async function startCamera() {
+  if (state.mode !== 'off') return stop();
+  const t = targets();
+  if (t.error) { state.error = t.error; return emit({ status: true }); }
+  if (!('MediaStreamTrackProcessor' in window)) { state.error = 'Этот WebView не поддерживает захват кадров. Обновите Microsoft Edge WebView2.'; return emit({ status: true }); }
+  const id = ++runId;
+  Object.assign(state, { mode: 'loading', error: '', info: '' });
+  emit({ status: true });
+  try {
+    const source = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: prefs.device ? { exact: prefs.device } : undefined, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, max: 30 } },
+      audio: false,
+    });
+    if (id !== runId) return source.getTracks().forEach((x) => x.stop());
+    stream = source;
+    stream.getVideoTracks()[0].onended = () => fail(id, 'Камера отключена.');
+    spawn();
+    worker.postMessage({ t: 'init' });
+  } catch (e) {
+    fail(id, e.name === 'NotAllowedError' ? 'Доступ к камере запрещён. Разрешите его в окне запроса и в «Параметры Windows → Конфиденциальность → Камера».'
+      : e.name === 'NotReadableError' ? 'Камера занята другой программой. Если это VSeeFace — выберите в нём камеру «[OpenSeeFace tracking]» и включите VMC receiver.'
+      : e.name === 'NotFoundError' || e.name === 'OverconstrainedError' ? 'Камера не найдена. Проверьте подключение или выберите другую.'
+      : 'Не удалось открыть камеру: ' + e.message);
+  }
+}
+
+export function startDemo() {
+  if (state.mode !== 'off') return;
+  const t = targets();
+  if (t.error) { state.error = t.error; return emit({ status: true }); }
+  runId++;
+  spawn();
+  Object.assign(state, { mode: 'demo', error: '', info: '' });
+  worker.postMessage({ t: 'demo', options: prefs });
+  emit({ status: true });
+}
+
+export function calibrate() { setPose(''); worker?.postMessage({ t: 'calibrate' }); }
+export function setPose(name) {
+  state.pose = state.pose === name ? '' : name;
+  worker?.postMessage({ t: 'pose', name: state.pose });
+  emit({ status: true });
+}
+
+// ---------- local preview: pack a frame exactly like the stream does (src-tauri/src/stream.rs) ----------
+function quat([pitch, yaw, roll], gain) {
+  // MediaPipe -> Unity, YXZ (same as the VMC packets built in Rust)
+  const [x, y, z] = [-pitch, yaw, -roll].map((v) => v * 0.5 * gain);
+  const [a, b, c] = [x, y, z].map(Math.cos), [r, s, t] = [x, y, z].map(Math.sin);
+  return [r * b * c + a * s * t, a * s * c - r * b * t, a * b * t - r * s * c, a * b * c + r * s * t];
+}
+export function previewSchema(names) {
+  return { v: 1, bones: ['LeftUpperArm', 'RightUpperArm', 'Neck', 'Head'], blends: names };
+}
+export function previewFrame(out) {
+  const blends = Object.values(out.blends);
+  const buf = new ArrayBuffer(14 + 4 * 8 + blends.length), d = new DataView(buf);
+  d.setUint8(0, 1); d.setUint8(1, 1); // hips position stays 0 = keep the model's own rest height
+  const arm = (dir) => (out.arms ? [0, 0, dir * Math.sin(0.63), Math.cos(0.63)] : [0, 0, 0, 1]);
+  let o = 14;
+  for (const q of [arm(1), arm(-1), quat(out.angles, 0.21), quat(out.angles, 0.79)]) {
+    const sign = q[3] < 0 ? -1 : 1;
+    for (const c of q) { d.setInt16(o, Math.round(Math.max(-1, Math.min(1, c * sign)) * 32767), true); o += 2; }
+  }
+  for (const v of blends) d.setUint8(o++, Math.round(Math.max(0, Math.min(1, v)) * 255));
+  return buf;
+}

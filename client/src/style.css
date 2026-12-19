@@ -127,6 +127,19 @@ details .input { margin-top: 8px; }
 .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; }
 input[type=range] { width: 100%; accent-color: var(--accent); }
 
+/* tracking (Face Link) */
+.fl-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px; }
+@media (max-width: 1100px) { .fl-grid { grid-template-columns: 1fr; } }
+.fl-stage { display: flex; gap: 18px; flex-wrap: wrap; }
+.fl-preview { width: 240px; height: 320px; cursor: default; }
+.fl-side { display: flex; flex-direction: column; gap: 8px; flex: 1; min-width: 200px; }
+.fl-buttons { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+.fl-meters { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; }
+.fl-flags { display: grid; gap: 8px; }
+.check { display: flex; align-items: center; gap: 6px; margin: 6px 0; cursor: pointer; }
+.check input { accent-color: var(--accent); width: 16px; height: 16px; }
+.presets .btn.on { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; }
+
 /* settings modal */
 .modal { position: fixed; inset: 0; background: #000a; display: grid; place-items: center; z-index: 10; }
 .modal .panel { width: 420px; }

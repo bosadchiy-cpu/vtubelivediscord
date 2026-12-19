@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod facelink;
 mod stream;
 
 use std::{fs, io::Write, path::Path};
@@ -106,7 +107,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(stream::Streams::default())
-        .invoke_handler(tauri::generate_handler![read_model, set_on_top, stream::start_stream, stream::stop_stream])
+        .invoke_handler(tauri::generate_handler![read_model, set_on_top, facelink::vmc_send, stream::start_stream, stream::stop_stream])
         .setup(|app| {
             #[cfg(windows)]
             on_top::install();

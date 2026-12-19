@@ -13,6 +13,9 @@ const boneName = (n) => {
 };
 // VRM 0.x preset blendshape names -> three-vrm (VRM 1.0) expression names.
 const PRESET = { a: 'aa', i: 'ih', u: 'ou', e: 'ee', o: 'oh', joy: 'happy', sorrow: 'sad', fun: 'relaxed', blink_l: 'blinkLeft', blink_r: 'blinkRight', lookup: 'lookUp', lookdown: 'lookDown', lookleft: 'lookLeft', lookright: 'lookRight' };
+// ARKit (webcam tracker) -> standard expressions, used only when the model has no ARKit shape of that name.
+// One source per target expression: several writers would overwrite each other every frame.
+const ARKIT_FALLBACK = { JawOpen: ['aa'], EyeBlinkLeft: ['blinkLeft'], EyeBlinkRight: ['blinkRight'], MouthFunnel: ['ou'], JoyFull: ['happy'], AngryFull: ['angry'], SorrowFull: ['sad'], FunFull: ['relaxed'], SurprisedFull: ['surprised', 'Surprised'] };
 
 export async function createVrm(canvas, bytes) {
   const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
@@ -66,7 +69,7 @@ export async function createVrm(canvas, bytes) {
       bones = (s.bones ?? []).map((n) => ({ node: vrm.humanoid.getNormalizedBoneNode(boneName(n)), target: new THREE.Quaternion() }));
       hips = vrm.humanoid.getNormalizedBoneNode('hips');
       const has = (n) => vrm.expressionManager?.getExpression(n) && n;
-      blends = (s.blends ?? []).map((n) => ({ name: has(n) || has(PRESET[n.toLowerCase()]) || has(n.toLowerCase()), value: 0, target: 0 }));
+      blends = (s.blends ?? []).map((n) => ({ name: has(n) || has(PRESET[n.toLowerCase()]) || has(n.toLowerCase()) || ARKIT_FALLBACK[n]?.map(has).find(Boolean), value: 0, target: 0 }));
     },
     frame(buf) {
       const d = new DataView(buf);
@@ -84,7 +87,8 @@ export async function createVrm(canvas, bytes) {
       // Exponential smoothing hides network jitter at any render rate.
       const a = 1 - Math.exp(-dt * 25);
       for (const b of bones) if (b.node) b.node.quaternion.slerp(b.target, a);
-      if (hips && hipsTarget) hips.position.lerp(tv.set(...hipsTarget), a);
+      // (0,0,0) = the sender gave no hips position (webcam tracker): keep the model's own rest height.
+      if (hips && hipsTarget && hipsTarget.some((v) => v !== 0)) hips.position.lerp(tv.set(...hipsTarget), a);
       for (const b of blends) if (b.name) vrm.expressionManager.setValue(b.name, (b.value += (b.target - b.value) * a));
       vrm.update(dt);
       renderer.render(scene, camera);

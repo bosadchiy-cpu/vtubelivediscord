@@ -4,22 +4,10 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { api, upload, connect, session, thumbUrl, fmtSize, getModel } from './api.js';
 import { makeThumb, createRenderer, DEFAULT_VIEW, clampView } from './render/index.js';
+import { h } from './dom.js';
+import * as FL from './facelink/index.js';
+import { trackingPage } from './facelink/panel.js';
 
-// ---------- tiny DOM helper (textContent only: user data never becomes HTML) ----------
-function h(tag, props = {}, ...kids) {
-  const [name, ...cls] = tag.split('.');
-  const el = document.createElement(name || 'div');
-  if (cls.length) el.className = cls.join(' ');
-  for (const [k, v] of Object.entries(props)) {
-    if (v == null || v === false) continue;
-    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'class') el.className += ' ' + v;
-    else if (k in el && k !== 'list') el[k] = v;
-    else el.setAttribute(k, v);
-  }
-  el.append(...kids.flat(Infinity).filter((k) => k != null && k !== false));
-  return el;
-}
 const app = document.getElementById('app');
 
 function toast(text, { error = false, action } = {}) {
@@ -86,6 +74,7 @@ function renderAuth(mode = 'login', error = '') {
 }
 
 function logout() {
+  FL.stop(); // the camera must not keep running for a signed-out user
   ws?.close();
   ws = null;
   if (isTauri()) invoke('stop_stream');
@@ -238,7 +227,7 @@ function pageLibrary() {
   ];
 }
 
-const STATUS = { live: ['live', 'В эфире'], waiting: ['warn', ''], auth: ['warn', ''], connecting: ['warn', ''], error: ['', ''], stopped: ['', 'Эфир выключен'] };
+const STATUS = { live: ['live', 'В эфире'], conflict: ['warn', ''], waiting: ['warn', ''], auth: ['warn', ''], connecting: ['warn', ''], error: ['', ''], stopped: ['', 'Эфир выключен'] };
 
 // ---------- framing: what the friend sees ----------
 const PW = 240, PH = 320; // same 3:4 aspect as the friend's overlay window, so the preview is exact
@@ -336,11 +325,17 @@ function pageStream() {
   const sel = selModel();
   const st = S.stream;
   const port = h('input.input', { type: 'number', min: 1024, max: 65535, value: localStorage.vmcPort || 39539, style: 'width:110px', disabled: st.on, onchange: (e) => { localStorage.vmcPort = e.target.value; } });
-  const source = sel.kind === 'vrm'
+  const webcam = FL.state.mode !== 'off' && FL.prefs.toLink;
+  const source = sel.kind === 'vrm' && webcam
+    ? h('div.source', {}, h('div', { style: 'flex:1' }, h('b', {}, 'Источник: веб-камера на этом ПК'),
+        h('p.muted', {}, 'Мимика идёт со страницы «Трекинг». Отправку VMC из VSeeFace на этот порт выключите.')),
+      h('label', { class: 'field' }, h('span.muted', {}, 'Порт VMC'), port))
+    : sel.kind === 'vrm'
     ? h('div.source', {}, h('div', { style: 'flex:1' }, h('b', {}, 'Источник: VSeeFace / Warudo / VNyan (протокол VMC)'),
         h('ol', {}, h('li', {}, 'В VSeeFace: ', h('b', {}, 'Settings → General settings → OSC/VMC Protocol → Send data'), ' включить'),
           h('li', {}, 'IP ', h('b', {}, '127.0.0.1'), ', порт как справа'),
-          h('li', {}, 'В VSeeFace должна быть загружена та же модель'))),
+          h('li', {}, 'В VSeeFace должна быть загружена та же модель'),
+          h('li', {}, 'Или без VSeeFace: ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); go('tracking'); } }, 'веб-камера на странице «Трекинг»')))),
       h('label', { class: 'field' }, h('span.muted', {}, 'Порт VMC'), port))
     : h('div.source', {}, h('div', {}, h('b', {}, 'Источник: VTube Studio'),
         h('ol', {}, h('li', {}, 'В VTube Studio: ', h('b', {}, 'Настройки → Start API'), ' (порт 8001)'),
@@ -379,7 +374,7 @@ if (isTauri()) {
   listen('stream-status', ({ payload: p }) => {
     if (p.gen !== S.stream.gen) return;
     Object.assign(S.stream, { state: p.state, msg: p.msg, on: p.state !== 'stopped' });
-    if (p.state === 'error') toast(p.msg, { error: true });
+    if (p.state === 'error' || p.state === 'conflict') toast(p.msg, { error: true });
     render();
   });
   listen('stream-viewers', ({ payload: p }) => { if (p.gen === S.stream.gen) { S.stream.viewers = p.n; render(); } });
@@ -410,7 +405,7 @@ function render() {
       h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { emitTo('overlay', 'overlay-toggle-top'); setTimeout(render, 150); } },
         localStorage.overlayOnTop !== '0' ? 'Поверх окон: вкл' : 'Поверх окон: выкл'),
       h('button.btn', { onclick: closeOverlay }, 'Закрыть')),
-    { friends: pageFriends, library: pageLibrary, stream: pageStream }[S.page]());
+    { friends: pageFriends, library: pageLibrary, stream: pageStream, tracking: () => trackingPage({ selModel, toast }) }[S.page]());
   const scroll = app.querySelector('.main')?.scrollTop ?? 0;
   app.replaceChildren(h('div.shell', {},
     h('aside.side', {},
@@ -418,6 +413,7 @@ function render() {
       nav('friends', 'Друзья', incoming ? h('span.count', {}, incoming) : null),
       nav('library', 'Библиотека'),
       nav('stream', 'Эфир', S.stream.on ? h('span.dot', { class: S.stream.state === 'live' ? 'live' : 'warn' }) : null),
+      nav('tracking', 'Трекинг', FL.state.mode !== 'off' ? h('span.dot.ok') : null),
       h('div.me', {}, avatar(me.tag, 'online'),
         h('div.tag', { style: 'flex:1;min-width:0' }, tagEl(me.tag)),
         h('button', { title: 'Скопировать тег', onclick: () => { navigator.clipboard.writeText(me.tag); toast('Тег скопирован'); } }, '⧉'),
@@ -427,4 +423,6 @@ function render() {
   app.querySelector('.main').scrollTop = scroll;
 }
 
+// Tracking start/stop changes the nav dot and the Stream page source text.
+FL.subscribe((e) => { if (e.status) render(); });
 session.token && session.user ? boot() : renderAuth();
