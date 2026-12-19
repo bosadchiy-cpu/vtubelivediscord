@@ -110,7 +110,8 @@ function refresh() {
   ui.msg.className = s.error ? 'err' : 'muted';
   ui.help.textContent = targetsHelp();
   ui.linkLabel.textContent = `Avatar Link · порт ${FL.linkPort()}`;
-  if (!on) { ui.fps.textContent = '— FPS'; ui.sent.textContent = 'Нет потока'; setMeters(null); }
+  if (!on) { ui.sent.textContent = 'Нет потока'; setMeters(null); }
+  fpsInfo();
 }
 function setMeters(u) {
   for (const k in METERS) {
@@ -131,9 +132,21 @@ FL.subscribe((e) => {
     ui.dot.className = 'dot ' + dot; ui.state.textContent = state; ui.hud.textContent = hud;
     return;
   }
-  if (e.fps != null) ui.fps.textContent = e.fps + ' FPS';
+  if (e.fps != null || e.cam != null) fpsInfo();
   if (e.status) refresh();
 });
+
+// Shows what the camera promises vs what actually gets processed, and why they may differ.
+function fpsInfo() {
+  const s = FL.state, want = FL.prefs.fps;
+  if (s.mode !== 'camera') { ui.fps.textContent = '— FPS'; ui.fpsHint.textContent = ''; return; }
+  ui.fps.textContent = `Камера ${s.camFps || '—'} к/с · обработка ${s.fps || '—'} FPS`;
+  ui.fpsHint.textContent = s.camFps && s.camFps < want - 1
+    ? `Камера не отдаёт ${want} к/с в этом режиме — выберите меньшую частоту или другую камеру.`
+    : s.fps && s.camFps && s.fps < s.camFps * 0.75
+      ? 'Кадров меньше, чем обещает камера: обычно мало света, и камера удлиняет выдержку. Добавьте света или выключите в настройках камеры «Low light compensation».'
+      : '';
+}
 
 async function fillCameras() {
   try {
@@ -157,6 +170,11 @@ function build() {
   ui.state = h('b', {}, '');
   ui.hud = h('span.muted', {}, '');
   ui.fps = h('span.muted', {}, '— FPS');
+  ui.fpsHint = h('span.muted', { style: 'font-size:12px' }, '');
+  const rate = h('div.seg', { role: 'radiogroup', 'aria-label': 'Частота камеры' }, FL.FPS_CHOICES.map((n) => h('button', {
+    class: p.fps === n ? 'on' : '', role: 'radio', 'aria-checked': String(p.fps === n),
+    onclick: (e) => { for (const b of rate.children) { b.classList.toggle('on', b === e.currentTarget); b.setAttribute('aria-checked', String(b === e.currentTarget)); } FL.setFps(n); },
+  }, n + ' FPS')));
   ui.sent = h('span.muted', {}, 'Нет потока');
   ui.preview = h('div.preview.fl-preview');
   ui.start = h('button.btn.primary', { onclick: () => FL.startCamera() }, 'Включить камеру');
@@ -189,6 +207,8 @@ function build() {
               h('div.status', {}, ui.dot, ui.state), ui.hud, ui.fps, ui.sent,
               h('div.fl-buttons', {}, ui.start, ui.cal, ui.demo),
               h('label.field', {}, h('span.muted', {}, 'Камера'), ui.device),
+              h('div.field', {}, h('span.muted', {}, 'Частота камеры · меняется на лету'), rate),
+              ui.fpsHint,
               h('button.btn', { onclick: async () => {
                 if (!isTauri()) return ctx.toast('Открыть файл можно только в приложении', { error: true });
                 const path = await open({ multiple: false, filters: [{ name: 'VRM', extensions: ['vrm'] }] });

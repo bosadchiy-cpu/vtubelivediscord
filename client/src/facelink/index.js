@@ -7,14 +7,27 @@ export const VSF_PORT = 39540;
 export const linkPort = () => +localStorage.vmcPort || 39539;
 
 function loadPrefs() {
-  try { return { ...defaults, toLink: true, toVsf: false, device: '', ...JSON.parse(localStorage.facelink || '{}') }; }
-  catch { return { ...defaults, toLink: true, toVsf: false, device: '' }; }
+  try { return { ...defaults, toLink: true, toVsf: false, device: '', fps: 30, ...JSON.parse(localStorage.facelink || '{}') }; }
+  catch { return { ...defaults, toLink: true, toVsf: false, device: '', fps: 30 }; }
 }
 export const prefs = loadPrefs();
 export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); worker?.postMessage({ t: 'settings', options: prefs }); };
 
 // mode: 'off' | 'loading' | 'camera' | 'demo'
-export const state = { mode: 'off', pose: '', fps: 0, ui: null, error: '', poses: [] };
+export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, ui: null, error: '', poses: [] };
+export const FPS_CHOICES = [15, 30, 60];
+const videoConstraints = () => ({ width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: prefs.fps } });
+const reportCamFps = () => { state.camFps = Math.round(stream?.getVideoTracks()[0]?.getSettings().frameRate || 0); emit({ cam: state.camFps }); };
+
+/** Changes the camera frame rate on the fly (no restart); the camera may only offer some rates. */
+export async function setFps(n) {
+  prefs.fps = n;
+  savePrefs();
+  const track = stream?.getVideoTracks()[0];
+  if (!track) return;
+  await track.applyConstraints(videoConstraints()).catch(() => {});
+  reportCamFps();
+}
 const listeners = new Set();
 export const subscribe = (fn) => (listeners.add(fn), () => listeners.delete(fn));
 const emit = (what) => listeners.forEach((fn) => fn(what));
@@ -90,13 +103,13 @@ export function stop(message = '', isError = false) {
   stream?.getTracks().forEach((t) => t.stop()); // releases the camera
   stream = null;
   busy = false;
-  Object.assign(state, { mode: 'off', pose: '', fps: 0, ui: null, error: isError ? message : '', info: isError ? '' : message });
+  Object.assign(state, { mode: 'off', pose: '', fps: 0, camFps: 0, ui: null, error: isError ? message : '', info: isError ? '' : message });
   emit({ status: true });
 }
 
-// 30 FPS max, one frame in flight: the worker never queues stale frames.
+// At most the chosen FPS, one frame in flight: the worker never queues stale frames.
 function submit(image, id) {
-  if (id !== runId || !worker || busy || performance.now() - prevSubmit < 29) return image.close();
+  if (id !== runId || !worker || busy || performance.now() - prevSubmit < 1000 / prefs.fps - 4) return image.close();
   busy = true;
   prevSubmit = performance.now();
   worker.postMessage({ t: 'image', image }, [image]);
@@ -129,11 +142,12 @@ export async function startCamera() {
   emit({ status: true });
   try {
     const source = await navigator.mediaDevices.getUserMedia({
-      video: { deviceId: prefs.device ? { exact: prefs.device } : undefined, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, max: 30 } },
+      video: { deviceId: prefs.device ? { exact: prefs.device } : undefined, ...videoConstraints() },
       audio: false,
     });
     if (id !== runId) return source.getTracks().forEach((x) => x.stop());
     stream = source;
+    reportCamFps();
     stream.getVideoTracks()[0].onended = () => fail(id, 'Камера отключена.');
     spawn();
     worker.postMessage({ t: 'init' });
