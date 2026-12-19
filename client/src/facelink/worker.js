@@ -94,7 +94,7 @@ function tick() {
         cal: f.calibrating,
         learning: f.learning,
         autoPose: f.auto,
-        autoWeight: f.auto ? b[f.auto] : 0,
+        autoWeight: f.autoWeight,
         wait: f.wait,
         ok: f.ok,
         frames: count,

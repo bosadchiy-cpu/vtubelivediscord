@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
-import { channels, poses } from '../facelink/motion.js';
+import { channels, poses, v3extra } from '../facelink/motion.js';
 import { applyGaze, gazeRoute, isGaze, gazeKeys } from './gaze.js';
 import { DEFAULT_VIEW } from './index.js';
 
@@ -49,10 +49,12 @@ export async function createVrm(canvas, bytes) {
   const capabilities = {
     arkit: channels.filter(has).length,
     poses: poses.filter(resolve).length,
+    v3: v3extra.filter(has).length,
     gaze: complete ? 'EyeLook' : canApply ? (applier.constructor.type === 'bone' ? 'кости глаз' : 'VRM LookAt') : 'ограничен',
   };
   // Wide-open eyes: scale the eye bones (they carry iris and highlight) so the pupils look smaller.
-  const eyeNodes = ['leftEye', 'rightEye'].map((k) => vrm.humanoid.getRawBoneNode(k)).filter(Boolean);
+  // Models with their own IrisSmall shapes (Avatar_Link_v3) do it in the mesh, without touching the white.
+  const eyeNodes = has('IrisSmallLeft') ? [] : ['leftEye', 'rightEye'].map((k) => vrm.humanoid.getRawBoneNode(k)).filter(Boolean);
   let wide = [];
   let route = 'none';
   const values = Object.fromEntries(gazeKeys.map((k) => [k, 0]));

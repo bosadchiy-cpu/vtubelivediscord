@@ -219,3 +219,73 @@ test('«Мой диапазон» learns a weak face so small movements reach th
   for (const end = t + 1500; t < end; t += 20) { m.input({ ...rest, BrowInnerUp: 0.1 }, t); b = m.tick(t).blends; }
   assert.ok(b.BrowInnerUp > 0.9, 'learned brow ' + b.BrowInnerUp.toFixed(2));
 });
+
+// ---- 1.0.8: blink pairing, brow axis, expression map, v3 profile ----
+import { v3extra, channels, poses } from '../src/facelink/motion.js';
+const last = (face, opts = {}, pose = '') => {
+  const m = new Motion();
+  m.options = settings(opts);
+  m.calibrate();
+  let t = 0;
+  for (; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.04 }, t);
+  m.pose = pose;
+  let o;
+  for (; t < 3500; t += 20) { m.input({ ...rest, JawOpen: 0.04, ...face }, t); o = m.tick(t); }
+  return o;
+};
+
+test('both eyes close together even when the camera scores them differently; a wink stays a wink', () => {
+  const b = last({ EyeBlinkLeft: 0.72, EyeBlinkRight: 0.42 }).blends;
+  assert.ok(b.EyeBlinkLeft > 0.95 && b.EyeBlinkRight > 0.95, b.EyeBlinkRight.toFixed(2));
+  const w = last({ EyeBlinkLeft: 0.8, EyeBlinkRight: 0.05 }).blends;
+  assert.ok(w.EyeBlinkLeft > 0.95 && w.EyeBlinkRight < 0.05);
+});
+
+test('brows travel most of the way on a medium raise and up/down do not fight', () => {
+  const b = last({ BrowInnerUp: 0.15, BrowOuterUpLeft: 0.1, BrowOuterUpRight: 0.1 }).blends;
+  assert.ok(b.BrowInnerUp > 0.6 && b.BrowOuterUpLeft > 0.6, 'medium raise ' + b.BrowInnerUp.toFixed(2));
+  const d = last({ BrowDownLeft: 0.2, BrowDownRight: 0.2, BrowInnerUp: 0.05 }).blends;
+  assert.ok(d.BrowDownLeft > 0.85 && d.BrowInnerUp < 0.05, 'frown wins over a small inner raise');
+});
+
+test('smile ladder: light smile, joy, laughter', () => {
+  const light = last({ MouthSmileLeft: 0.15, MouthSmileRight: 0.15 }).blends;
+  assert.ok(light.SoftSmile > 0.2 && light.JoyFull < 0.05, 'light ' + light.SoftSmile.toFixed(2));
+  const big = { MouthSmileLeft: 0.5, MouthSmileRight: 0.5, CheekSquintLeft: 0.1, CheekSquintRight: 0.1, EyeSquintLeft: 0.25, EyeSquintRight: 0.25 };
+  assert.ok(last(big).blends.JoyFull > 0.3);
+  const laugh = last({ ...big, JawOpen: 0.6 }, { mapV3: true }).blends;
+  assert.ok(laugh.LaughLive > 0.3 && laugh.JoyFull < laugh.LaughLive, 'v3 laugh ' + laugh.LaughLive.toFixed(2));
+  assert.ok(laugh.JawOpen > 0.9, 'the live jaw is untouched');
+});
+
+test('frown alone is irritation, with a sneer anger, with a smile gloating (v3)', () => {
+  const frown = { BrowDownLeft: 0.25, BrowDownRight: 0.25 };
+  assert.ok(last(frown, { mapV3: true }).blends.IrritatedLive > 0.3);
+  const a = last({ ...frown, NoseSneerLeft: 0.12, NoseSneerRight: 0.12 }, { mapV3: true }).blends;
+  assert.ok(a.AngryFull > 0.3 && a.EarBackLeft > 0.3);
+  assert.ok(last({ ...frown, MouthSmileLeft: 0.4, MouthSmileRight: 0.4 }, { mapV3: true }).blends.GloatingLive > 0.2);
+});
+
+test('profiles keep a stable schema: 70 channels standard, 99 for v3, also in the neutral frame', () => {
+  const std = last({}), ext = last({ EyeWideLeft: 0.14, EyeWideRight: 0.14 }, { mapV3: true });
+  assert.equal(Object.keys(std.blends).length, 70);
+  assert.ok(!v3extra.some((k) => k in std.blends));
+  const names = Object.keys(ext.blends);
+  assert.equal(names.length, 99);
+  assert.deepEqual(new Set(names), new Set([...channels, ...poses, ...v3extra]));
+  const z = new Motion(); z.options = settings({ mapV3: true });
+  assert.deepEqual(Object.keys(z.tick(0).blends), names, 'same order when tracking is lost');
+  const b = ext.blends;
+  assert.ok(b.EyeWideLeft === 0 && b.LidWideLeft > 0.7 && b.IrisSmallLeft > 0.7, 'lids and iris instead of EyeWide');
+});
+
+test('v3: split brows, no generic inner brow, manual buttons go to the full Manual groups', () => {
+  const b = last({ BrowInnerUp: 0.3, BrowOuterUpLeft: 0.2, BrowOuterUpRight: 0.05 }, { mapV3: true }).blends;
+  assert.equal(b.BrowInnerUp, 0);
+  assert.ok(b.BrowRaiseLeft > 0.8, 'shared raise on the left ' + b.BrowRaiseLeft.toFixed(2));
+  assert.ok(b.BrowInnerUpRight > b.BrowInnerUpLeft, 'inner-only part on the right');
+  const m = last({}, { mapV3: true }, 'JoyFull').blends;
+  assert.ok(m.JoyManual > 0.99 && m.JoyFull < 0.01);
+  const s = last({}, {}, 'JoyFull').blends;
+  assert.ok(s.JoyFull > 0.99 && !('JoyManual' in s));
+});
