@@ -114,6 +114,23 @@ export class Motion {
     }
     const free = clamp(1 - occupied);
     const jaw = scale(v.JawOpen, cfg.jaw / 100, 0.58);
+    // A webcam estimates both irises noisily. Use one calibrated signed signal
+    // per axis so opposing shapes cannot pull the eyes apart. Hold during blinks.
+    const delta = (k) => (this.raw[k] ?? 0) - (this.zero[k] ?? 0);
+    const gazeAxis = (key, difference) => {
+      if (!ok || !cfg.eyes) return filter(key, 0, 0.12);
+      if (Math.max(v.EyeBlinkLeft, v.EyeBlinkRight) > 0.42) return this.state[key] || 0;
+      const target = Math.sign(difference) * scale(Math.abs(difference), 0.045, 0.56) * cfg.eyes / 100;
+      return filter(key, target, 0.046 + 0.082 * gain);
+    };
+    const x = gazeAxis('gazeX', (delta('EyeLookOutLeft') + delta('EyeLookInRight') -
+      delta('EyeLookInLeft') - delta('EyeLookOutRight')) / 2);
+    const y = gazeAxis('gazeY', (delta('EyeLookUpLeft') + delta('EyeLookUpRight') -
+      delta('EyeLookDownLeft') - delta('EyeLookDownRight')) / 2);
+    const gaze = {
+      EyeLookOutLeft: x, EyeLookInRight: x, EyeLookInLeft: -x, EyeLookOutRight: -x,
+      EyeLookUpLeft: y, EyeLookUpRight: y, EyeLookDownLeft: -y, EyeLookDownRight: -y,
+    };
     for (const k of channels) {
       let u = scale(v[k], 0.045, 0.92),
         tau = 0.042 + 0.093 * gain;
@@ -126,8 +143,8 @@ export class Motion {
         tau = 0.015 + 0.02 * gain;
       }
       if (k.startsWith('EyeLook')) {
-        u = (scale(v[k], 0.09, 0.79) * cfg.eyes) / 100;
-        tau = 0.046 + 0.082 * gain;
+        result[k] = free * Math.max(0, gaze[k]);
+        continue;
       }
       if (/^(EyeSquint|EyeWide|CheekSquint)/.test(k))
         u *= 1 - scale(v[k.endsWith('Left') ? 'EyeBlinkLeft' : 'EyeBlinkRight'], 0.18, 0.64);

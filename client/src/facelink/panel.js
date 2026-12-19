@@ -17,40 +17,47 @@ const SLIDERS = [
 ];
 const FLAGS = [['invertX', 'Поворот ↔ наоборот'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
 const TITLES = { SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть' };
-const METERS = { mouth: 'Рот', brow: 'Брови', smile: 'Улыбка', blink: 'Моргание' };
-const PW = 240, PH = 320, PREVIEW_VIEW = { cx: 0, cy: 0.84, h: 0.42 };
+const METERS = { mouth: 'Рот', brow: 'Брови', smile: 'Улыбка', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕' };
+const PW = 360, PH = 480, PREVIEW_VIEW = { cx: 0, cy: 0.84, h: 0.42 };
 
 let ctx = null; // { selModel, toast } from main.js
 let root = null;
 const ui = {};
 
 // ---------- preview: the avatar driven by the same frames that go out ----------
-const preview = { key: null, r: null, names: '', drawn: 0, local: null };
+const preview = { key: undefined, rev: 0, r: null, names: '', drawn: 0, local: localStorage.previewVrm || null };
 async function showPreview() {
   const m = ctx.selModel();
   const want = preview.local ? 'file:' + preview.local : m?.kind === 'vrm' ? m.hash : null;
   if (want === preview.key) return;
+  const rev = ++preview.rev;
   preview.key = want;
+  ui.profile.textContent = '';
+  ui.returnModel.hidden = !preview.local;
   preview.r?.dispose();
   preview.r = null;
   preview.names = '';
   if (!want) return ui.preview.replaceChildren(h('span.muted', { style: 'padding:14px;text-align:center' }, m?.kind === 'live2d'
     ? 'В эфире выбрана Live2D-модель. Веб-камера работает только с VRM: для Live2D эфир берёт мимику из VTube Studio.'
-    : 'Выберите VRM-модель на странице «Эфир» или откройте файл с диска'));
+    : m ? 'Выберите VRM-модель на странице «Эфир» или откройте файл с диска' : 'Откройте VRM-модель кнопкой «Проверить VRM с диска»'));
   ui.preview.replaceChildren(h('span.muted', {}, 'Загрузка модели…'));
   try {
     const bytes = preview.local ? await invoke('read_model', { path: preview.local }) : await getModel(m.hash);
-    if (preview.key !== want) return;
+    if (rev !== preview.rev) return;
     const canvas = h('canvas');
     const r = await createRenderer('vrm', canvas, bytes);
-    if (preview.key !== want) return r.dispose();
+    if (rev !== preview.rev) return r.dispose();
     ui.preview.replaceChildren(canvas);
     r.resize(PW, PH);
     r.setView(PREVIEW_VIEW);
     r.render(0);
     preview.r = r;
+    const c = r.capabilities;
+    const source = preview.local ? 'С диска · ' + preview.local.split(/[\\/]/).pop() : 'Модель эфира';
+    ui.profile.textContent = source + ' · ARKit ' + c.arkit + '/52 · Взгляд — ' + c.gaze +
+      ' · Эмоции ' + c.poses + '/' + poses.length + (preview.local ? ' · Только превью' : '');
   } catch (e) {
-    if (preview.key === want) ui.preview.replaceChildren(h('span.muted', {}, 'Не удалось открыть модель: ' + e.message));
+    if (rev === preview.rev) ui.preview.replaceChildren(h('span.muted', {}, 'Не удалось открыть модель: ' + e.message));
   }
 }
 function drawPreview(out) {
@@ -69,7 +76,7 @@ function drawPreview(out) {
 function statusText() {
   const s = FL.state, u = s.ui;
   if (s.mode === 'loading') return ['warn', 'Запуск', 'Разрешите доступ к камере · загрузка трекера'];
-  if (s.mode === 'demo') return ['live', 'Тест', 'Поворот головы, улыбка, моргание, рот, брови'];
+  if (s.mode === 'demo') return ['live', 'Тест', 'Поворот головы, взгляд, улыбка, моргание, рот, брови'];
   if (s.mode === 'camera') {
     if (!u || u.cal) return ['warn', 'Калибровка', !u?.tx ? 'Поместите лицо в центр кадра' : u.wait ? 'Откройте глаза и расслабьте рот' : 'Смотрите прямо · рот закрыт'];
     if (!u.ok) return ['warn', 'Пауза', 'Лицо вне кадра'];
@@ -177,6 +184,8 @@ function build() {
   }, n + ' FPS')));
   ui.sent = h('span.muted', {}, 'Нет потока');
   ui.preview = h('div.preview.fl-preview');
+  ui.profile = h('p.muted', { style: 'font-size:12px;overflow-wrap:anywhere', role: 'status' });
+  ui.returnModel = h('button.btn', { hidden: true, onclick: () => { preview.local = null; localStorage.removeItem('previewVrm'); showPreview(); } }, 'Вернуться к модели эфира');
   ui.start = h('button.btn.primary', { onclick: () => FL.startCamera() }, 'Включить камеру');
   ui.cal = h('button.btn', { onclick: () => FL.calibrate(), title: 'Две секунды смотрите прямо, рот закрыт' }, 'Калибровка');
   ui.demo = h('button.btn', { onclick: () => FL.startDemo(), title: '6 секунд тестовых движений без камеры' }, '▷ Тест без камеры');
@@ -194,7 +203,7 @@ function build() {
   }));
 
   const sliders = h('div', {}, SLIDERS.map(knob));
-  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults); FL.savePrefs(); const fresh = build(); root.replaceWith(fresh); root = fresh; refresh(); } }, 'Сбросить');
+  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults); FL.savePrefs(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); } }, 'Сбросить');
 
   return h('div.fl', {},
     h('div.page-head', {}, h('h1', {}, 'Трекинг лица'), h('span.muted', {}, 'Веб-камера на этом ПК · MediaPipe · видео никуда не отправляется')),
@@ -212,10 +221,10 @@ function build() {
               h('button.btn', { onclick: async () => {
                 if (!isTauri()) return ctx.toast('Открыть файл можно только в приложении', { error: true });
                 const path = await open({ multiple: false, filters: [{ name: 'VRM', extensions: ['vrm'] }] });
-                if (path) { preview.local = path; showPreview(); }
+                if (path) { preview.key = null; preview.local = path; localStorage.previewVrm = path; showPreview(); }
               } }, 'Проверить VRM с диска'),
               h('span.muted', { style: 'font-size:12px' }, 'Файл не загружается на сервер'))),
-          ui.msg),
+          ui.profile, ui.returnModel, ui.msg),
         h('h2', {}, 'Сигналы'),
         h('div.panel', {}, meters)),
       h('div', {},

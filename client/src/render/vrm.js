@@ -2,6 +2,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { channels, poses } from '../facelink/motion.js';
+import { applyGaze, gazeRoute, isGaze, gazeKeys } from './gaze.js';
 import { DEFAULT_VIEW } from './index.js';
 
 // VMC sends Unity HumanBodyBones names; VRM 1.0 renamed the thumb chain.
@@ -35,7 +37,23 @@ export async function createVrm(canvas, bytes) {
   VRMUtils.combineSkeletons(gltf.scene);
   const v0 = vrm.meta.metaVersion === '0';
   if (v0) VRMUtils.rotateVRM0(vrm);
-  vrm.lookAt = null; // eyes come from the stream, not from a look-at target
+  const applier = vrm.lookAt?.applier;
+  vrm.lookAt = null; // keep automatic look-at off, select one gaze source per schema
+  const byName = new Map((vrm.expressionManager?.expressions ?? []).map((e) => [e.expressionName.toLowerCase(), e.expressionName]));
+  const has = (n) => n && (vrm.expressionManager?.getExpression(n) ? n : byName.get(n.toLowerCase()));
+  const resolve = (n) => has(n) || has(PRESET[n.toLowerCase()]) || ARKIT_FALLBACK[n]?.map(has).find(Boolean);
+  const complete = gazeKeys.every(has);
+  const eyeBones = ['leftEye', 'rightEye'].every((k) => vrm.humanoid.getNormalizedBoneNode(k));
+  const canApply = !!applier && (applier.constructor.type === 'bone' ? eyeBones :
+    ['lookLeft', 'lookRight', 'lookUp', 'lookDown'].every(has));
+  const capabilities = {
+    arkit: channels.filter(has).length,
+    poses: poses.filter(resolve).length,
+    gaze: complete ? 'EyeLook' : canApply ? (applier.constructor.type === 'bone' ? 'кости глаз' : 'VRM LookAt') : 'ограничен',
+  };
+  let route = 'none';
+  const values = Object.fromEntries(gazeKeys.map((k) => [k, 0]));
+  const canonical = new Map(gazeKeys.map((k) => [k.toLowerCase(), k]));
   vrm.scene.traverse((o) => { o.frustumCulled = false; });
   scene.add(vrm.scene);
 
@@ -64,12 +82,22 @@ export async function createVrm(canvas, bytes) {
   let hipsTarget = null;
 
   return {
+    capabilities,
     setSchema(s) {
+      // A stream can switch senders mid-session. Release stale expressions and eye transforms.
+      for (const b of blends) if (b.name) vrm.expressionManager.setValue(b.name, 0);
+      if (route === 'lookAt') applier.applyYawPitch(0, 0);
+      for (const b of bones) if (b.eye && b.node) b.node.quaternion.identity();
+      for (const k of gazeKeys) values[k] = 0;
+      route = gazeRoute(s.bones ?? [], s.blends ?? [], complete, canApply);
       ver = s.v;
-      bones = (s.bones ?? []).map((n) => ({ node: vrm.humanoid.getNormalizedBoneNode(boneName(n)), target: new THREE.Quaternion() }));
+      bones = (s.bones ?? []).map((n) => ({ eye: /^(left|right)eye$/i.test(n), node: vrm.humanoid.getNormalizedBoneNode(boneName(n)), target: new THREE.Quaternion() }));
       hips = vrm.humanoid.getNormalizedBoneNode('hips');
-      const has = (n) => vrm.expressionManager?.getExpression(n) && n;
-      blends = (s.blends ?? []).map((n) => ({ name: has(n) || has(PRESET[n.toLowerCase()]) || has(n.toLowerCase()) || ARKIT_FALLBACK[n]?.map(has).find(Boolean), value: 0, target: 0 }));
+      blends = (s.blends ?? []).map((n) => ({
+        name: isGaze(n) && route !== 'shapes' ? null : resolve(n),
+        key: route === 'lookAt' && canonical.get(n.toLowerCase()),
+        value: 0, target: 0,
+      }));
     },
     frame(buf) {
       const d = new DataView(buf);
@@ -89,7 +117,12 @@ export async function createVrm(canvas, bytes) {
       for (const b of bones) if (b.node) b.node.quaternion.slerp(b.target, a);
       // (0,0,0) = the sender gave no hips position (webcam tracker): keep the model's own rest height.
       if (hips && hipsTarget && hipsTarget.some((v) => v !== 0)) hips.position.lerp(tv.set(...hipsTarget), a);
-      for (const b of blends) if (b.name) vrm.expressionManager.setValue(b.name, (b.value += (b.target - b.value) * a));
+      for (const b of blends) {
+        b.value += (b.target - b.value) * a;
+        if (b.name) vrm.expressionManager.setValue(b.name, b.value);
+        if (b.key) values[b.key] = b.value;
+      }
+      if (route === 'lookAt') applyGaze(applier, values);
       vrm.update(dt);
       renderer.render(scene, camera);
     },

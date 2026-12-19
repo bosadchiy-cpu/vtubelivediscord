@@ -49,6 +49,7 @@ function renderAuth(mode = 'login', error = '') {
           : await api('POST', '/api/login', { tag: f.get('tag'), password: f.get('password') });
         session.token = r.token;
         session.user = r.user;
+        localStorage.removeItem('offline');
         if (isReg) toast(`Ваш тег: ${r.user.tag} — по нему вас найдут друзья`);
         boot();
       } catch (err) {
@@ -63,6 +64,8 @@ function renderAuth(mode = 'login', error = '') {
     h('div.err', { role: 'alert' }, error),
     h('button.btn.primary', { type: 'submit', style: 'width:100%;padding:11px' }, isReg ? 'Создать аккаунт' : 'Войти'),
     h('details', {}, h('summary', {}, 'Сервер'), h('input.input', { name: 'server', value: session.server, placeholder: 'https://avatar.example.com' })),
+    h('button.btn', { type: 'button', style: 'width:100%;margin-top:14px', onclick: () => { localStorage.offline = '1'; S.page = 'tracking'; render(); } }, 'Без входа — только трекинг'),
+    h('p.muted', { style: 'font-size:12px;text-align:center;margin:6px 0 0' }, 'Камера, превью и вывод в VSeeFace без аккаунта. Друзьям и эфиру нужен вход.'),
   );
   app.replaceChildren(h('div.auth', {}, h('div.auth-card', {},
     h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Avatar Link'),
@@ -81,6 +84,7 @@ function logout() {
   api('POST', '/api/logout').catch(() => {});
   session.token = '';
   session.user = null;
+  localStorage.removeItem('offline');
   renderAuth();
 }
 addEventListener('logout', () => { if (session.token) { session.token = ''; toast('Сессия истекла, войдите снова', { error: true }); logout(); } });
@@ -394,11 +398,14 @@ function settingsModal() {
     h('div', { style: 'display:flex;gap:8px;margin-top:20px' }, h('button.btn.danger', { onclick: () => { S.settings = false; logout(); } }, 'Выйти из аккаунта'), h('button.btn.primary', { style: 'margin-left:auto', onclick: close }, 'Готово'))));
 }
 
+const offline = () => !session.token && localStorage.offline === '1';
+
 function render() {
-  if (!session.token) return;
+  if (!session.token && !offline()) return;
+  if (offline()) S.page = 'tracking'; // friends, library and stream need the server
   const incoming = S.friends.filter((f) => f.status === 'incoming').length;
   const nav = (id, label, extra) => h('button.nav', { class: S.page === id ? 'on' : '', onclick: () => go(id) }, label, extra);
-  const me = session.user;
+  const me = session.user ?? { tag: 'Без входа#' };
   const main = h('main.main', {},
     S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
       h('button.btn', { onclick: () => emitTo('overlay', 'overlay-toggle-lock') }, 'Закрепить / переместить'),
@@ -410,9 +417,9 @@ function render() {
   app.replaceChildren(h('div.shell', {},
     h('aside.side', {},
       h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Avatar Link'),
-      nav('friends', 'Друзья', incoming ? h('span.count', {}, incoming) : null),
-      nav('library', 'Библиотека'),
-      nav('stream', 'Эфир', S.stream.on ? h('span.dot', { class: S.stream.state === 'live' ? 'live' : 'warn' }) : null),
+      !offline() && nav('friends', 'Друзья', incoming ? h('span.count', {}, incoming) : null),
+      !offline() && nav('library', 'Библиотека'),
+      !offline() && nav('stream', 'Эфир', S.stream.on ? h('span.dot', { class: S.stream.state === 'live' ? 'live' : 'warn' }) : null),
       nav('tracking', 'Трекинг', FL.state.mode !== 'off' ? h('span.dot.ok') : null),
       h('div.me', {}, avatar(me.tag, 'online'),
         h('div.tag', { style: 'flex:1;min-width:0' }, tagEl(me.tag)),
@@ -425,4 +432,4 @@ function render() {
 
 // Tracking start/stop changes the nav dot and the Stream page source text.
 FL.subscribe((e) => { if (e.status) render(); });
-session.token && session.user ? boot() : renderAuth();
+session.token && session.user ? boot() : offline() ? render() : renderAuth();
