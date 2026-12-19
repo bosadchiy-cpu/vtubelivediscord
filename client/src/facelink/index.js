@@ -11,8 +11,8 @@ function loadPrefs() {
   catch { return { ...defaults, toLink: true, toVsf: false, device: '', fps: 30 }; }
 }
 export const prefs = loadPrefs();
-// 1.0.6: brow amplitude became a gain (100% = the face's own range), so old cap-style values reset once.
-if (!prefs.browGain) { prefs.brows = defaults.brows; prefs.browGain = true; try { localStorage.facelink = JSON.stringify(prefs); } catch {} }
+// 1.0.7: gains now act on webcam-sized ranges, so 150-200% from older versions would saturate on noise. Reset once.
+if (!prefs.webcamRange) { prefs.brows = defaults.brows; prefs.expr = defaults.expr; prefs.webcamRange = true; try { localStorage.facelink = JSON.stringify(prefs); } catch {} }
 export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); worker?.postMessage({ t: 'settings', options: prefs }); };
 
 // mode: 'off' | 'loading' | 'camera' | 'demo'
@@ -65,6 +65,13 @@ function spawn() {
     if (d.error) return fail(id, 'Ошибка трекера: ' + d.error);
     if (d.out) return onOut(d.out, d.time);
     if (d.ui) { state.ui = d.ui; return emit({ ui: d.ui }); }
+    if (d.learned) {
+      const n = Object.keys(d.learned).length;
+      prefs.range = { ...prefs.range, ...d.learned };
+      savePrefs();
+      state.info = n ? `Диапазон сохранён: ${n} движений лица подстроены под вас.` : 'Движения не замечены — диапазон не изменён. Попробуйте ещё раз, двигая бровями, глазами и губами сильнее.';
+      return emit({ status: true });
+    }
     if (d.demoEnd) return stop('Тест завершён. Если аватар двигался, вывод настроен.');
     if (d.ready) {
       state.poses = d.poses;
@@ -172,6 +179,8 @@ export function startDemo() {
   emit({ status: true });
 }
 
+export function learnRange() { state.info = ''; worker?.postMessage({ t: 'learn' }); emit({ status: true }); }
+export function forgetRange() { prefs.range = null; savePrefs(); state.info = 'Личный диапазон сброшен — стандартный для веб-камеры.'; emit({ status: true }); }
 export function calibrate() { setPose(''); worker?.postMessage({ t: 'calibrate' }); }
 export function setPose(name) {
   state.pose = state.pose === name ? '' : name;

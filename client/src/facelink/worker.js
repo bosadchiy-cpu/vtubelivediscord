@@ -75,6 +75,7 @@ function tick() {
     );
   }
   const f = motion.tick(now);
+  if (f.learned) postMessage({ learned: f.learned });
   if (f.ok || now - motion.at < 1400 || now - start < 1400) {
     postMessage({ out: f, time: s });
     lastSent = now;
@@ -91,6 +92,9 @@ function tick() {
       ui: {
         state: phase,
         cal: f.calibrating,
+        learning: f.learning,
+        autoPose: f.auto,
+        autoWeight: f.auto ? b[f.auto] : 0,
         wait: f.wait,
         ok: f.ok,
         frames: count,
@@ -98,7 +102,12 @@ function tick() {
         gazeX: Math.max(b.EyeLookOutLeft, b.EyeLookInRight, b.EyeLookInLeft, b.EyeLookOutRight),
         gazeY: Math.max(b.EyeLookUpLeft, b.EyeLookUpRight, b.EyeLookDownLeft, b.EyeLookDownRight),
         mouth: b.JawOpen,
-        brow: Math.max(b.BrowInnerUp, b.BrowDownLeft, b.BrowDownRight, b.BrowOuterUpLeft, b.BrowOuterUpRight),
+        brow: Math.max(b.BrowInnerUp, b.BrowOuterUpLeft, b.BrowOuterUpRight),
+        browDown: Math.max(b.BrowDownLeft, b.BrowDownRight),
+        wide: Math.max(b.EyeWideLeft, b.EyeWideRight),
+        squint: Math.max(b.EyeSquintLeft, b.EyeSquintRight, b.CheekSquintLeft, b.CheekSquintRight),
+        sneer: Math.max(b.NoseSneerLeft, b.NoseSneerRight, b.MouthFrownLeft, b.MouthFrownRight),
+        lips: Math.max(b.MouthPucker, b.MouthPressLeft, b.MouthPressRight, b.MouthShrugUpper, b.MouthRollLower),
         smile: Math.max(b.MouthSmileLeft, b.MouthSmileRight),
         blink: Math.max(b.EyeBlinkLeft, b.EyeBlinkRight),
       },
@@ -155,6 +164,7 @@ self.onmessage = async ({ data: m }) => {
     if (m.t === 'settings') motion.options = settings(m.options || {});
     if (phase !== 'camera') return;
     if (m.t === 'calibrate') motion.calibrate();
+    if (m.t === 'learn') motion.learn(performance.now());
     if (m.t === 'pose') motion.pose = poses.includes(m.name) ? m.name : '';
   } catch (e) {
     postMessage({ error: String(e) });

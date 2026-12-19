@@ -14,14 +14,15 @@ const SLIDERS = [
   ['smooth', 'Сглаживание', 100, 'Больше — плавнее, но с задержкой'],
   ['brows', 'Брови: усиление', 200, '100% — как на лице; больше — заметнее, меньше — спокойнее'],
   ['expr', 'Мимика: усиление', 200, 'Рот, щёки, глаза. 100% — как на лице, больше — заметнее'],
-  ['auto', 'Авто-эмоции по сочетаниям', 100, 'Улыбка с прищуром → радость, нахмуренность → злость и т. д. 0% — выключено'],
+  ['auto', 'Авто-эмоции: сила', 100, 'Улыбка с прищуром → радость, нахмуренность → злость и т. д. 0% — выключено'],
+  ['autoSens', 'Авто-эмоции: чувствительность', 200, 'Больше — эмоция включается от меньшего движения лица'],
   ['jaw', 'Порог открытия рта', 35, 'Если рот приоткрывается в тишине — увеличьте'],
   ['head', 'Движение головы', 100, ''],
   ['eyes', 'Движение глаз', 100, ''],
 ];
 const FLAGS = [['invertX', 'Поворот ↔ наоборот'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
 const TITLES = { SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть' };
-const METERS = { mouth: 'Рот', brow: 'Брови', smile: 'Улыбка', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕' };
+const METERS = { mouth: 'Рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция' };
 const PW = 360, PH = 480, PREVIEW_VIEW = { cx: 0, cy: 0.84, h: 0.42 };
 
 let ctx = null; // { selModel, toast } from main.js
@@ -84,6 +85,7 @@ function statusText() {
   if (s.mode === 'camera') {
     if (!u || u.cal) return ['warn', 'Калибровка', !u?.tx ? 'Поместите лицо в центр кадра' : u.wait ? 'Откройте глаза и расслабьте рот' : 'Смотрите прямо · рот закрыт'];
     if (!u.ok) return ['warn', 'Пауза', 'Лицо вне кадра'];
+    if (u.learning > 0 && u.learning < 1) return ['warn', 'Диапазон ' + Math.round(u.learning * 100) + '%', 'Поднимите и нахмурьте брови, широко раскройте глаза, прищурьтесь, улыбнитесь, сморщите нос, надуйте и сожмите губы'];
     return ['live', 'Трекинг', s.pose ? 'Эмоция · ' + (TITLES[s.pose] || s.pose) : 'Мимика по лицу'];
   }
   return ['', 'Выключено', 'Камера выключена'];
@@ -112,6 +114,8 @@ function refresh() {
   ui.start.disabled = s.mode === 'demo';
   ui.demo.disabled = on;
   ui.cal.disabled = s.mode !== 'camera';
+  ui.learn.disabled = s.mode !== 'camera';
+  ui.forget.hidden = !FL.prefs.range;
   ui.device.disabled = on;
   for (const b of ui.poses.children) {
     b.disabled = s.mode !== 'camera';
@@ -161,6 +165,7 @@ FL.subscribe((e) => {
   if (!root) return;
   if (e.ui) {
     setMeters(e.ui);
+    ui.vautoWeight.textContent = e.ui.autoPose ? (TITLES[e.ui.autoPose] || e.ui.autoPose) + ' ' + Math.round(100 * e.ui.autoWeight) + '%' : '—';
     const t = FL.targets();
     ui.sent.textContent = e.ui.tx ? (t.list?.length ? 'VMC · отправка' : 'Только превью') : 'Пауза';
     const [dot, state, hud] = statusText();
@@ -216,6 +221,8 @@ function build() {
   ui.returnModel = h('button.btn', { hidden: true, onclick: () => { preview.local = null; localStorage.removeItem('previewVrm'); showPreview(); } }, 'Вернуться к модели эфира');
   ui.start = h('button.btn.primary', { onclick: () => FL.startCamera() }, 'Включить камеру');
   ui.cal = h('button.btn', { onclick: () => FL.calibrate(), title: 'Две секунды смотрите прямо, рот закрыт' }, 'Калибровка');
+  ui.learn = h('button.btn', { onclick: () => FL.learnRange(), title: '8 секунд: покажите все движения лица в полную силу — трекер подстроит чувствительность под вас' }, 'Мой диапазон');
+  ui.forget = h('button.btn', { onclick: () => FL.forgetRange(), title: 'Вернуть стандартный диапазон для веб-камеры' }, 'Сбросить диапазон');
   ui.demo = h('button.btn', { onclick: () => FL.startDemo(), title: '6 секунд тестовых движений без камеры' }, '▷ Тест без камеры');
   ui.device = h('select.input', { onchange: (e) => { p.device = e.target.value; FL.savePrefs(); } }, h('option', { value: '' }, 'Основная камера'));
   ui.msg = h('p.muted', { role: 'status' }, '');
@@ -231,7 +238,7 @@ function build() {
   }));
 
   const sliders = h('div', {}, SLIDERS.map(knob));
-  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults); FL.savePrefs(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); } }, 'Сбросить');
+  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults, { range: p.range }); FL.savePrefs(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); } }, 'Сбросить');
 
   return h('div.fl', {},
     h('div.page-head', {}, h('h1', {}, 'Трекинг лица'), h('span.muted', {}, 'Веб-камера на этом ПК · MediaPipe · видео никуда не отправляется')),
@@ -242,7 +249,7 @@ function build() {
             ui.preview,
             h('div.fl-side', {},
               h('div.status', {}, ui.dot, ui.state), ui.hud, ui.fps, ui.sent,
-              h('div.fl-buttons', {}, ui.start, ui.cal, ui.demo),
+              h('div.fl-buttons', {}, ui.start, ui.cal, ui.learn, ui.forget, ui.demo),
               h('label.field', {}, h('span.muted', {}, 'Камера'), ui.device),
               h('div.field', {}, h('span.muted', {}, 'Частота камеры · меняется на лету'), rate),
               ui.fpsHint,

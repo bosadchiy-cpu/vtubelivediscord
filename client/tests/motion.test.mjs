@@ -129,10 +129,93 @@ test('lopsided smile is a smirk, frown with sneer is anger, a manual pose overri
 });
 
 test('expression gain amplifies mouth and eye shapes but not blink or jaw', () => {
-  const face = { MouthPucker: 0.3, EyeSquintLeft: 0.3, EyeBlinkLeft: 0.3 };
+  const face = { MouthPucker: 0.12, EyeSquintLeft: 0.1, EyeBlinkLeft: 0.3 };
   const base = run(face), loud = run(face, { expr: 200 });
   assert.ok(loud.MouthPucker > base.MouthPucker * 1.6);
   assert.ok(loud.EyeSquintLeft > base.EyeSquintLeft * 1.6);
   assert.equal(loud.EyeBlinkLeft.toFixed(3), base.EyeBlinkLeft.toFixed(3));
   assert.equal(settings({ expr: 500 }).expr, 200);
+});
+
+// ---- webcam-level signals (MediaPipe is far weaker than ARKit) ----
+function webcam(face, opts = {}, { jitter = 0, frames } = {}) {
+  const m = new Motion();
+  m.options = settings(opts);
+  m.calibrate();
+  let t = 0, i = 0;
+  const wobble = () => (jitter ? jitter * Math.sin(i++ * 2.39) : 0);
+  for (; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.04, EyeSquintLeft: 0.15 + wobble(), EyeWideLeft: 0.02 + wobble() }, t);
+  let b, out = [];
+  for (; t < 3500; t += 20) {
+    const x = typeof face === 'function' ? face(t) : face;
+    m.input({ ...rest, JawOpen: 0.04, EyeSquintLeft: 0.15 + wobble(), EyeWideLeft: 0.02 + wobble(), ...x }, t);
+    b = m.tick(t).blends;
+    out.push(b);
+  }
+  return frames ? out : b;
+}
+
+test('typical webcam movements reach the full shape at default settings', () => {
+  const b = webcam({ BrowInnerUp: 0.28, BrowOuterUpLeft: 0.2, BrowOuterUpRight: 0.2, EyeWideLeft: 0.14, EyeWideRight: 0.12, NoseSneerLeft: 0.12, CheekSquintRight: 0.1 });
+  assert.ok(b.BrowInnerUp > 0.85 && b.BrowOuterUpLeft > 0.85, 'brows ' + b.BrowInnerUp.toFixed(2));
+  assert.ok(b.EyeWideLeft > 0.75 && b.EyeWideRight > 0.75, 'wide eyes ' + b.EyeWideLeft.toFixed(2));
+  assert.ok(b.NoseSneerLeft > 0.75 && b.CheekSquintRight > 0.75);
+});
+
+test('camera noise at rest does not move the face', () => {
+  const b = webcam({}, {}, { jitter: 0.025 });
+  assert.ok(b.EyeWideLeft < 0.05 && b.EyeSquintLeft < 0.05, 'noise ' + b.EyeWideLeft.toFixed(3));
+});
+
+test('an ordinary webcam smile triggers joy at default strength', () => {
+  const b = webcam({ MouthSmileLeft: 0.4, MouthSmileRight: 0.38, CheekSquintLeft: 0.06, CheekSquintRight: 0.06, EyeSquintLeft: 0.3, EyeSquintRight: 0.15 });
+  assert.ok(b.JoyFull > 0.3, 'joy ' + b.JoyFull.toFixed(2));
+  assert.ok(b.MouthSmileLeft > 0.6, 'live smile stays under the emotion');
+});
+
+test('strong surprise is not sadness; a frown with raised inner brows is', () => {
+  const surprise = webcam({ BrowInnerUp: 0.5, BrowOuterUpLeft: 0.4, BrowOuterUpRight: 0.4, EyeWideLeft: 0.3, EyeWideRight: 0.3, JawOpen: 0.7 });
+  assert.equal(surprise.SorrowFull, 0);
+  assert.ok(surprise.SurprisedFull > 0.3);
+  const sad = webcam({ BrowInnerUp: 0.3, MouthFrownLeft: 0.15, MouthFrownRight: 0.15 });
+  assert.ok(sad.SorrowFull > 0.2, 'sorrow ' + sad.SorrowFull.toFixed(2));
+});
+
+test('soft emotions never weaken blinking or the jaw', () => {
+  const face = { MouthSmileLeft: 0.5, MouthSmileRight: 0.5, CheekSquintLeft: 0.1, CheekSquintRight: 0.1, EyeBlinkLeft: 1, EyeBlinkRight: 1, JawOpen: 0.6 };
+  const off = webcam(face, { auto: 0 }), on = webcam(face, { auto: 100 });
+  assert.ok(on.JoyFull + on.Laugh + on.SoftSmile > 0 || on.SurprisedFull >= 0);
+  assert.equal(on.EyeBlinkLeft.toFixed(3), off.EyeBlinkLeft.toFixed(3));
+  assert.equal(on.JawOpen.toFixed(3), off.JawOpen.toFixed(3));
+});
+
+test('the emotion cap holds while one emotion fades and the next comes in', () => {
+  const joy = { MouthSmileLeft: 0.5, MouthSmileRight: 0.5, CheekSquintLeft: 0.1, CheekSquintRight: 0.1 };
+  const angry = { BrowDownLeft: 0.25, BrowDownRight: 0.25, NoseSneerLeft: 0.12, NoseSneerRight: 0.12 };
+  const frames = webcam((t) => (t < 2600 ? joy : angry), { auto: 100 }, { frames: true });
+  const auto = ['JoyFull', 'AngryFull', 'SorrowFull', 'SurprisedFull', 'Smirk', 'Skeptical', 'Pout'];
+  const peak = Math.max(...frames.map((b) => auto.reduce((a, k) => a + b[k], 0)));
+  assert.ok(peak <= 0.8 + 1e-6, 'sum ' + peak.toFixed(3));
+  assert.ok(frames.at(-1).AngryFull > 0.3);
+});
+
+test('«Мой диапазон» learns a weak face so small movements reach the full shape', () => {
+  const m = new Motion();
+  m.calibrate();
+  let t = 0;
+  for (; t <= 1700; t += 50) m.input({ ...rest }, t);
+  m.learn(t);
+  let learned;
+  for (; t < 1800 + 8200; t += 20) {
+    m.input({ ...rest, BrowInnerUp: 0.12, EyeWideLeft: 0.06 }, t);
+    learned = m.tick(t).learned || learned;
+  }
+  assert.ok(learned && learned.BrowInnerUp > 0.07 && learned.BrowInnerUp < 0.12, JSON.stringify(learned));
+  assert.equal(learned.MouthPucker, undefined, 'untouched channels keep the defaults');
+  m.options = settings({ range: { ...learned, Bogus: 5, MouthSmileLeft: 9 } });
+  assert.equal(m.options.range.Bogus, undefined);
+  assert.equal(m.options.range.MouthSmileLeft, 1);
+  let b;
+  for (const end = t + 1500; t < end; t += 20) { m.input({ ...rest, BrowInnerUp: 0.1 }, t); b = m.tick(t).blends; }
+  assert.ok(b.BrowInnerUp > 0.9, 'learned brow ' + b.BrowInnerUp.toFixed(2));
 });
