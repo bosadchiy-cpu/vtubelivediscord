@@ -21,7 +21,7 @@ const SLIDERS = [
   ['head', 'Движение головы', 100, ''],
   ['eyes', 'Движение глаз', 100, ''],
 ];
-const FLAGS = [['invertX', 'Поворот ↔ наоборот'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
+const FLAGS = [['hands', 'Трекинг рук и пальцев (веб-камера)'], ['invertX', 'Поворот ↔ наоборот'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
 const TITLES = { SoftSmileLive: 'Лёгкая улыбка', LaughLive: 'Смех', CuriousLive: 'Интерес', IrritatedLive: 'Раздражение', GloatingLive: 'Злорадство', SuspiciousLive: 'Подозрение', DisapprovalLive: 'Неодобрение', PoutLive: 'Обида', SmirkLiveLeft: 'Ухмылка', SmirkLiveRight: 'Ухмылка', SkepticalLiveLeft: 'Недоверие', SkepticalLiveRight: 'Недоверие', SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть' };
 const EMOTIONS = [
   ['soft', 'Лёгкая улыбка', 'слабая улыбка'], ['joy', 'Радость', 'улыбка + щёки + прищур'], ['laugh', 'Смех', 'радость + открытый рот'],
@@ -31,7 +31,7 @@ const EMOTIONS = [
   ['sorrow', 'Грусть', 'брови домиком + уголки вниз'], ['suspicious', 'Подозрение', 'прищур + поворот головы'], ['disapproval', 'Неодобрение', 'сжатые губы'],
   ['pout', 'Обида', 'губы трубочкой'],
 ];
-const METERS = { mouth: 'Рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция' };
+const METERS = { mouth: 'Рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция', hands: 'Руки в кадре' };
 const PW = 360, PH = 480;
 // Head and shoulders, centred on the model's head bone; a dragged / zoomed framing is kept per model.
 const autoView = () => { const head = preview.r?.capabilities.head; return { cx: head?.cx ?? 0, cy: (head?.cy ?? 0.86) - 0.02, h: 0.42 }; };
@@ -87,8 +87,8 @@ async function showPreview() {
 function drawPreview(out) {
   const r = preview.r;
   if (!r || !ui.preview.isConnected || document.hidden) return;
-  const names = Object.keys(out.blends);
-  if (names.join() !== preview.names) { preview.names = names.join(); r.setSchema(FL.previewSchema(names)); }
+  const names = Object.keys(out.blends), bones = FL.previewBones(out), key = names.join() + '|' + bones.join();
+  if (key !== preview.names) { preview.names = key; r.setSchema(FL.previewSchema(names, bones)); }
   r.frame(FL.previewFrame(out));
   const now = performance.now();
   if (now - preview.drawn < 33) return; // 30 FPS is plenty for a check

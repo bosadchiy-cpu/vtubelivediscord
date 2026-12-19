@@ -53,6 +53,7 @@ export const defaults = {
   invertZ: false,
   arms: true,
   reverseArms: false,
+  hands: false, // webcam hand and finger tracking
   range: null, // { channel: peak } measured by «Мой диапазон»
 };
 export function settings(data = {}) {

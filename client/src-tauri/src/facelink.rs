@@ -15,6 +15,9 @@ pub struct Frame {
     blends: Vec<(String, f32)>,
     arms: bool,
     reverse_arms: bool,
+    /// Webcam hand tracking: local rotations [x, y, z, w] in Avatar Link's convention (see hands.js).
+    #[serde(default)]
+    bones: Vec<(String, [f32; 4])>,
 }
 
 fn quat([pitch, yaw, roll]: [f32; 3], gain: f32) -> [f32; 4] {
@@ -44,7 +47,7 @@ fn bundle(content: Vec<OscPacket>) -> Vec<u8> {
 /// no Root/Hips are sent, so every model keeps its own rest height.
 pub fn packets(f: &Frame, time: f32, full: bool) -> Vec<Vec<u8>> {
     let mut m = vec![msg("/VMC/Ext/OK", vec![OscType::Int(1)]), msg("/VMC/Ext/T", vec![OscType::Float(time)])];
-    if f.arms {
+    if f.arms && f.bones.is_empty() {
         for dir in [-1.0f32, 1.0] {
             let side = if dir > 0.0 { "LeftUpperArm" } else { "RightUpperArm" };
             let flip = if full || f.reverse_arms { 1.0 } else { -1.0 };
@@ -57,6 +60,15 @@ pub fn packets(f: &Frame, time: f32, full: bool) -> Vec<Vec<u8>> {
     }
     m.push(bone("Neck", [0.0, 0.114615, 0.033396], quat(f.angles, 0.21)));
     m.push(bone("Head", [0.0, 0.072209, -0.009307], quat(f.angles, 0.79)));
+    // VSeeFace takes arm rotations mirrored in X compared with Avatar Link (same rule as the fixed arm
+    // pose above, including the «reverse arms» switch).
+    let mirror = !full && !f.reverse_arms;
+    for (name, q) in &f.bones {
+        if !name.is_empty() && name.len() <= 64 && q.iter().all(|v| v.is_finite()) {
+            let q = if mirror { [q[0], -q[1], -q[2], q[3]] } else { *q };
+            m.push(bone(name, [0.0, 0.0, 0.0], q));
+        }
+    }
     for (name, v) in &f.blends {
         if !name.is_empty() && name.len() <= 64 {
             m.push(msg("/VMC/Ext/Blend/Val", vec![OscType::String(name.clone()), OscType::Float(v.clamp(0.0, 1.0))]));
@@ -113,7 +125,7 @@ mod tests {
     #[test]
     fn splits_at_message_boundaries_and_applies_once() {
         let names = (0..70).map(|i| (format!("Shape{i:02}WithALongishName"), i as f32 / 70.0)).collect();
-        let f = Frame { angles: [0.1, -0.4, 0.3], blends: names, arms: true, reverse_arms: false };
+        let f = Frame { angles: [0.1, -0.4, 0.3], blends: names, arms: true, reverse_arms: false, bones: vec![] };
         for full in [true, false] {
             let pk = packets(&f, 0.03, full);
             assert!(pk.len() > 1, "70 shapes must not fit one datagram");
@@ -138,8 +150,25 @@ mod tests {
     }
 
     #[test]
+    fn hand_bones_replace_the_fixed_arms_and_mirror_for_vseeface() {
+        let q = [0.1f32, 0.2, 0.3, (1.0f32 - 0.14).sqrt()];
+        let f = Frame { angles: [0.0; 3], blends: vec![], arms: true, reverse_arms: false, bones: vec![("LeftUpperArm".into(), q), ("LeftIndexDistal".into(), q)] };
+        for (full, want) in [(true, q), (false, [q[0], -q[1], -q[2], q[3]])] {
+            let mut list = Vec::new();
+            for p in packets(&f, 0.0, full) {
+                flatten(decode_udp(&p).unwrap().1, &mut list);
+            }
+            let bones: Vec<_> = list.iter().filter(|m| m.addr == "/VMC/Ext/Bone/Pos").collect();
+            assert_eq!(bones.iter().filter(|m| m.args[0] == OscType::String("LeftUpperArm".into())).count(), 1, "no fixed arm next to the tracked one");
+            let idx = bones.iter().find(|m| m.args[0] == OscType::String("LeftIndexDistal".into())).unwrap();
+            let got: Vec<f32> = idx.args[4..].iter().map(|a| if let OscType::Float(v) = a { *v } else { panic!() }).collect();
+            assert_eq!(got, want.to_vec());
+        }
+    }
+
+    #[test]
     fn out_of_range_values_are_clamped() {
-        let f = Frame { angles: [0.0; 3], blends: vec![("JawOpen".into(), 3.0), ("".into(), 1.0)], arms: false, reverse_arms: false };
+        let f = Frame { angles: [0.0; 3], blends: vec![("JawOpen".into(), 3.0), ("".into(), 1.0)], arms: false, reverse_arms: false, bones: vec![] };
         let mut list = Vec::new();
         for p in packets(&f, 0.0, true) {
             flatten(decode_udp(&p).unwrap().1, &mut list);

@@ -92,7 +92,7 @@ function onOut(out, time) {
   const t = targets();
   if (t.error && state.error !== t.error) { state.error = t.error; emit({ status: true }); }
   if (t.error || !t.list.length || !isTauri()) return;
-  invoke('vmc_send', { frame: { angles: out.angles, blends: Object.entries(out.blends), arms: out.arms, reverseArms: out.reverseArms }, time, targets: t.list })
+  invoke('vmc_send', { frame: { angles: out.angles, blends: Object.entries(out.blends), arms: out.arms, reverseArms: out.reverseArms, bones: out.bones || [] }, time, targets: t.list })
     .then(() => { sendFailed = false; })
     .catch((e) => { if (!sendFailed) { sendFailed = true; state.error = 'Не удалось отправить VMC: ' + e; emit({ status: true }); } });
 }
@@ -262,16 +262,21 @@ function quat([pitch, yaw, roll], gain) {
   const [a, b, c] = [x, y, z].map(Math.cos), [r, s, t] = [x, y, z].map(Math.sin);
   return [r * b * c + a * s * t, a * s * c - r * b * t, a * b * t - r * s * c, a * b * c + r * s * t];
 }
-export function previewSchema(names) {
-  return { v: 1, bones: ['LeftUpperArm', 'RightUpperArm', 'Neck', 'Head'], blends: names };
+/** Bones of a preview frame: tracked hands replace the fixed arm pose. */
+export const previewBones = (out) => (out.bones?.length ? ['Neck', 'Head', ...out.bones.map((b) => b[0])] : ['LeftUpperArm', 'RightUpperArm', 'Neck', 'Head']);
+export function previewSchema(names, bones = ['LeftUpperArm', 'RightUpperArm', 'Neck', 'Head']) {
+  return { v: 1, bones, blends: names };
 }
 export function previewFrame(out) {
   const blends = Object.values(out.blends);
-  const buf = new ArrayBuffer(14 + 4 * 8 + blends.length), d = new DataView(buf);
-  d.setUint8(0, 1); d.setUint8(1, 1); // hips position stays 0 = keep the model's own rest height
   const arm = (dir) => (out.arms ? [0, 0, dir * Math.sin(0.63), Math.cos(0.63)] : [0, 0, 0, 1]);
+  const quats = out.bones?.length
+    ? [quat(out.angles, 0.21), quat(out.angles, 0.79), ...out.bones.map((b) => b[1])]
+    : [arm(1), arm(-1), quat(out.angles, 0.21), quat(out.angles, 0.79)];
+  const buf = new ArrayBuffer(14 + quats.length * 8 + blends.length), d = new DataView(buf);
+  d.setUint8(0, 1); d.setUint8(1, 1); // hips position stays 0 = keep the model's own rest height
   let o = 14;
-  for (const q of [arm(1), arm(-1), quat(out.angles, 0.21), quat(out.angles, 0.79)]) {
+  for (const q of quats) {
     const sign = q[3] < 0 ? -1 : 1;
     for (const c of q) { d.setInt16(o, Math.round(Math.max(-1, Math.min(1, c * sign)) * 32767), true); o += 2; }
   }

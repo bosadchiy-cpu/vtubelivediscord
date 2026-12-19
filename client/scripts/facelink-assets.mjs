@@ -40,4 +40,19 @@ if (createHash('sha256').update(data).digest('hex') !== PIN) {
   throw new Error('Face Landmarker model: SHA-256 mismatch');
 }
 await fs.writeFile(model, data);
+
+// Hand tracking model (MediaPipe Hand Landmarker, float16), pinned the same way.
+const hand = new URL('hand_landmarker.task', out);
+const HAND_PIN = 'fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1';
+let handData = await fs.readFile(hand).catch(() => null);
+if (!handData) {
+  const res = await fetch('https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task');
+  if (!res.ok) throw new Error('Hand Landmarker model download: HTTP ' + res.status);
+  handData = Buffer.from(await res.arrayBuffer());
+}
+if (createHash('sha256').update(handData).digest('hex') !== HAND_PIN) {
+  await fs.rm(hand, { force: true });
+  throw new Error('Hand Landmarker model: SHA-256 mismatch');
+}
+await fs.writeFile(hand, handData);
 console.log('Face Link assets ready');

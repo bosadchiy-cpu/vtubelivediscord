@@ -4,7 +4,7 @@ import { listen, emitTo } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getModel } from './api.js';
 import { createRenderer, DEFAULT_VIEW, clampView, viewControls } from './render/index.js';
-import { previewFrame, previewSchema } from './facelink/index.js';
+import { previewFrame, previewSchema, previewBones } from './facelink/index.js';
 
 // Presets are offsets from the head bone (cy in model heights), so every model's face lands in frame.
 const OFFSETS = { face: [0.04, 0.22], shoulders: [-0.02, 0.42], waist: [-0.12, 0.6] };
@@ -49,8 +49,8 @@ try {
 
 listen('obs-frame', ({ payload: out }) => {
   if (!r) return;
-  const n = Object.keys(out.blends);
-  if (n.join() !== names) { names = n.join(); r.setSchema(previewSchema(n)); }
+  const n = Object.keys(out.blends), bones = previewBones(out), key = n.join() + '|' + bones.join();
+  if (key !== names) { names = key; r.setSchema(previewSchema(n, bones)); }
   r.frame(previewFrame(out));
   if (!lastFrame) msg('');
   lastFrame = performance.now();

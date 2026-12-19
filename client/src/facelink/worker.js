@@ -2,10 +2,16 @@
 // It lives off the main thread on purpose: worker timers are not throttled when the window is
 // hidden or minimised to the tray, so tracking keeps running. Built as a classic script by
 // scripts/facelink-assets.mjs because MediaPipe loads its WASM loader with importScripts().
-import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import { FaceLandmarker, FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { Hands, restPose, HAND_BONES, syntheticHand } from './hands.js';
 import { Motion, settings, poses } from './motion.js';
 
 let tracker = null,
+  files = null,
+  handTracker = null,
+  handInit = null,
+  hands = new Hands(),
+  face = null,
   delegate = '',
   previous = 0;
 let phase = 'off', // 'off' | 'camera' | 'demo'
@@ -17,16 +23,34 @@ let phase = 'off', // 'off' | 'camera' | 'demo'
   ended = 0,
   loop = null;
 
+// Hand bones ride along only while hand tracking is on; when on, the list never changes length.
+const withBones = (f, now, live) => {
+  if (motion.options.hands) {
+    const rest = restPose(motion.options.arms);
+    f.bones = live ? hands.tick(now, motion.options) : HAND_BONES.map((n) => [n, rest[n]]);
+  }
+  return f;
+};
 const neutral = (now) => {
   const z = new Motion();
   z.options = motion.options;
-  return z.tick(now);
+  return withBones(z.tick(now), now, false);
 };
+function ensureHands() {
+  if (handTracker || handInit || !files) return;
+  const base = location.origin + '/facelink';
+  const make = (d) => HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: base + '/hand_landmarker.task', delegate: d },
+    runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+  });
+  handInit = make('GPU').catch(() => make('CPU')).then((t) => { handTracker = t; }, (e) => { handInit = null; postMessage({ error: 'Трекер рук не запустился: ' + e }); });
+}
 
 function stop() {
   if (phase !== 'off') postMessage({ out: neutral(performance.now()), time: 0 });
   phase = 'off';
   motion = new Motion();
+  hands = new Hands();
   count = 0;
   lastSent = 0;
   clearInterval(loop);
@@ -41,6 +65,7 @@ function begin(kind, options) {
   lastUI = 0;
   ended = 0;
   if (kind === 'camera') motion.calibrate();
+  if (motion.options.hands) ensureHands();
   loop = setInterval(tick, 20);
 }
 
@@ -75,7 +100,12 @@ function tick() {
       now,
     );
   }
-  const f = motion.tick(now);
+  if (phase === 'demo' && motion.options.hands) {
+    // Demo wave: left hand up beside the head, waving, then a fist.
+    const wave = Math.sin(s * 6) * 0.45, fist = s > 3.6 && s < 4.6 ? 1.2 : 0;
+    hands.input([syntheticHand('Left', { wrist: [0.88 + 0.03 * wave, 0.24], up: [Math.sin(wave), -Math.cos(wave), 0], curl: fist })], { x: 0.5, y: 0.35, width: 0.25 }, 4 / 3, now);
+  }
+  const f = withBones(motion.tick(now), now, true);
   if (f.learned) postMessage({ learned: f.learned });
   if (f.ok || now - motion.at < 1400 || now - start < 1400) {
     postMessage({ out: f, time: s });
@@ -112,6 +142,7 @@ function tick() {
         lips: Math.max(b.MouthPucker, b.MouthPressLeft, b.MouthPressRight, b.MouthShrugUpper, b.MouthRollLower),
         smile: Math.max(b.MouthSmileLeft, b.MouthSmileRight),
         blink: Math.max(b.EyeBlinkLeft, b.EyeBlinkRight),
+        hands: motion.options.hands ? hands.count / 2 : 0,
       },
     });
   }
@@ -133,6 +164,23 @@ function detect(image) {
       for (const { categoryName: k, score } of r.faceBlendshapes[0].categories)
         if (k !== '_neutral') frame[k[0].toUpperCase() + k.slice(1)] = score;
       if (phase === 'camera') motion.input(frame, performance.now());
+      const fl = r.faceLandmarks?.[0];
+      if (fl?.[234] && fl[454]) {
+        const ar = (image.displayWidth || image.width) / (image.displayHeight || image.height);
+        face = { x: (fl[234].x + fl[454].x) / 2, y: (fl[234].y + fl[454].y) / 2, width: Math.hypot((fl[454].x - fl[234].x) * ar, fl[454].y - fl[234].y) };
+      }
+    }
+    if (phase === 'camera' && motion.options.hands && handTracker) {
+      const ar = (image.displayWidth || image.width) / (image.displayHeight || image.height);
+      const hr = handTracker.detectForVideo(image, previous);
+      // MediaPipe labels hands as if the picture were mirrored; ours is the raw camera, so swap.
+      const list = (hr.landmarks || []).map((lm, i) => ({ side: hr.handedness?.[i]?.[0]?.categoryName === 'Left' ? 'Right' : 'Left', image: lm, world: hr.worldLandmarks[i] }));
+      if (list.length === 2 && list[0].side === list[1].side) {
+        // Both got the same label: the one further right in the picture is the user's left hand.
+        list.sort((a, b) => b.image[0].x - a.image[0].x);
+        list[0].side = 'Left'; list[1].side = 'Right';
+      }
+      hands.input(list, face, ar, performance.now());
     }
     postMessage({ done: true, found: !!mat, ms: performance.now() - t0 });
   } catch (e) {
@@ -146,7 +194,8 @@ self.onmessage = async ({ data: m }) => {
   try {
     if (m.t === 'init') {
       if (!tracker) {
-        const base = location.origin + '/facelink', files = await FilesetResolver.forVisionTasks(base);
+        const base = location.origin + '/facelink';
+        files = await FilesetResolver.forVisionTasks(base);
         // GPU (WebGL2 in the worker) is several times faster per face; CPU stays as the fallback.
         const make = (d) => FaceLandmarker.createFromOptions(files, {
           baseOptions: { modelAssetPath: base + '/face_landmarker.task', delegate: d },
@@ -166,7 +215,7 @@ self.onmessage = async ({ data: m }) => {
     if (m.t === 'start') return begin('camera', m.options);
     if (m.t === 'demo') return begin('demo', m.options);
     if (m.t === 'stop') return stop();
-    if (m.t === 'settings') motion.options = settings(m.options || {});
+    if (m.t === 'settings') { motion.options = settings(m.options || {}); if (motion.options.hands && phase !== 'off') ensureHands(); }
     if (phase !== 'camera') return;
     if (m.t === 'calibrate') motion.calibrate();
     if (m.t === 'learn') motion.learn(performance.now());
