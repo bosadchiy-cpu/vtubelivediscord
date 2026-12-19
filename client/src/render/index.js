@@ -5,6 +5,21 @@
 export const DEFAULT_VIEW = { cx: 0, cy: 0.5, h: 1.1 };
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 /** Same limits the server enforces. */
+/** Drag moves the framing, the wheel zooms, a double click goes back to reset(). */
+export function viewControls(el, get, set, reset) {
+  let drag = null;
+  el.title = 'Тяните мышью, колесо — масштаб, двойной клик — сброс';
+  el.style.cursor = 'grab';
+  el.addEventListener('pointerdown', (e) => { if (e.button) return; drag = { x: e.clientX, y: e.clientY, v: get() }; el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const k = drag.v.h / (el.clientHeight || 1); // model heights per pixel
+    set(clampView({ ...drag.v, cx: drag.v.cx - (e.clientX - drag.x) * k, cy: drag.v.cy + (e.clientY - drag.y) * k }));
+  });
+  el.addEventListener('pointerup', () => { drag = null; });
+  el.addEventListener('wheel', (e) => { e.preventDefault(); const v = get(); set(clampView({ ...v, h: v.h * (e.deltaY < 0 ? 1 / 1.1 : 1.1) })); }, { passive: false });
+  el.addEventListener('dblclick', () => set(reset()));
+}
 export const clampView = (v) => ({ cx: clamp(v.cx, -1, 1), cy: clamp(v.cy, -0.5, 1.5), h: clamp(v.h, 0.1, 2) });
 export async function createRenderer(kind, canvas, bytes) {
   if (kind === 'vrm') return (await import('./vrm.js')).createVrm(canvas, bytes);

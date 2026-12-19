@@ -74,6 +74,14 @@ export async function createVrm(canvas, bytes) {
   const box = new THREE.Box3().setFromObject(vrm.scene);
   const center = box.getCenter(new THREE.Vector3());
   const height = box.max.y - box.min.y;
+  // Where the head is, in view units (model heights from the feet / from the centre): framing follows the
+  // head instead of a fixed fraction of the height, so tall hair, ears or hats do not push the face away.
+  const headNode = vrm.humanoid.getRawBoneNode('head');
+  if (headNode) {
+    vrm.scene.updateMatrixWorld(true);
+    const p = headNode.getWorldPosition(new THREE.Vector3());
+    capabilities.head = { cx: (p.x - center.x) / height, cy: (p.y - box.min.y) / height };
+  }
 
   let bones = [], blends = [], ver = -1, hips = null;
   let view = DEFAULT_VIEW, size = [1, 1];

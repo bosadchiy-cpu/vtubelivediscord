@@ -332,3 +332,13 @@ test('the smile shape eases in and stops at 60%, where the ARKit grin starts to 
   const mild = webcam({ MouthSmileLeft: 0.2, MouthSmileRight: 0.2 }, { auto: 0 });
   assert.ok(mild.MouthSmileLeft > 0.25, 'a mild smile still shows ' + mild.MouthSmileLeft.toFixed(2));
 });
+
+import { exposureFor } from '../src/facelink/index.js';
+test('exposure is shortened only when it does not fit the frame interval (real webcam: 62.5 ms at 30 FPS)', () => {
+  const caps = { exposureMode: ['continuous', 'manual'], exposureTime: { min: 1.22, max: 10000 } };
+  assert.equal(exposureFor({ exposureTime: 625 }, caps, 30), 316, '31.6 ms fits 33.3 ms frames');
+  assert.equal(exposureFor({ exposureTime: 200 }, caps, 30), null, 'already short enough');
+  assert.equal(exposureFor({ exposureTime: 625 }, caps, 60), 158);
+  assert.equal(exposureFor({ exposureTime: 625 }, { exposureMode: ['continuous'] }, 30), null, 'camera without manual exposure');
+  assert.equal(exposureFor({}, caps, 30), null, 'no reported exposure');
+});

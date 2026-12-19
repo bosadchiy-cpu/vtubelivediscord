@@ -6,7 +6,7 @@ import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { h } from '../dom.js';
 import { getModel } from '../api.js';
-import { createRenderer } from '../render/index.js';
+import { createRenderer, clampView, viewControls } from '../render/index.js';
 import { defaults, poses, v3extra } from './motion.js';
 import * as FL from './index.js';
 
@@ -32,7 +32,16 @@ const EMOTIONS = [
   ['pout', 'Обида', 'губы трубочкой'],
 ];
 const METERS = { mouth: 'Рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция' };
-const PW = 360, PH = 480, PREVIEW_VIEW = { cx: 0, cy: 0.84, h: 0.42 };
+const PW = 360, PH = 480;
+// Head and shoulders, centred on the model's head bone; a dragged / zoomed framing is kept per model.
+const autoView = () => { const head = preview.r?.capabilities.head; return { cx: head?.cx ?? 0, cy: (head?.cy ?? 0.86) - 0.02, h: 0.42 }; };
+const viewKey = () => 'flView:' + preview.key;
+const getView = () => { try { return { ...autoView(), ...JSON.parse(localStorage[viewKey()]) }; } catch { return autoView(); } };
+function setPreviewView(v, keep = true) {
+  if (keep) localStorage[viewKey()] = JSON.stringify(v); else localStorage.removeItem(viewKey());
+  preview.r?.setView(clampView(v));
+  preview.r?.render(0);
+}
 
 let ctx = null; // { selModel, toast } from main.js
 let root = null;
@@ -63,9 +72,9 @@ async function showPreview() {
     if (rev !== preview.rev) return r.dispose();
     ui.preview.replaceChildren(canvas);
     r.resize(PW, PH);
-    r.setView(PREVIEW_VIEW);
-    r.render(0);
     preview.r = r;
+    r.setView(getView());
+    r.render(0);
     const c = r.capabilities;
     const source = preview.local ? 'С диска · ' + preview.local.split(/[\\/]/).pop() : 'Модель эфира';
     ui.profile.textContent = source + ' · ARKit ' + c.arkit + '/52 · Взгляд — ' + c.gaze +
@@ -198,7 +207,7 @@ FL.subscribe((e) => {
 function fpsInfo() {
   const s = FL.state, want = FL.prefs.fps;
   if (s.mode !== 'camera') { ui.fps.textContent = '— FPS'; ui.fpsHint.textContent = ''; return; }
-  ui.fps.textContent = `Камера ${s.camFps || '—'} к/с (приходит ${s.camReal || '—'}) · обработка ${s.fps || '—'} FPS · ${s.ms || '—'} мс/кадр${s.delegate ? ' · ' + s.delegate : ''}`;
+  ui.fps.textContent = `Камера ${s.camFps || '—'} к/с (приходит ${s.camReal || '—'}) · обработка ${s.fps || '—'} FPS · ${s.ms || '—'} мс/кадр${s.delegate ? ' · ' + s.delegate : ''}${s.exposure ? ' · выдержка ' + s.exposure + ' мс' : ''}`;
   ui.fpsHint.textContent = s.camFps && s.camFps < want - 1
     ? `Камера не отдаёт ${want} к/с в этом режиме — выберите меньшую частоту или другую камеру.`
     : s.fps && s.camFps && s.fps < s.camFps * 0.75
@@ -239,6 +248,7 @@ function build() {
   }, n + ' FPS')));
   ui.sent = h('span.muted', {}, 'Нет потока');
   ui.preview = h('div.preview.fl-preview');
+  viewControls(ui.preview, getView, setPreviewView, () => (localStorage.removeItem(viewKey()), autoView()));
   ui.profile = h('p.muted', { style: 'font-size:12px;overflow-wrap:anywhere', role: 'status' });
   ui.returnModel = h('button.btn', { hidden: true, onclick: () => { preview.local = null; localStorage.removeItem('previewVrm'); showPreview(); } }, 'Вернуться к модели эфира');
   ui.start = h('button.btn.primary', { onclick: () => FL.startCamera() }, 'Включить камеру');
@@ -276,6 +286,7 @@ function build() {
               h('label.field', {}, h('span.muted', {}, 'Камера'), ui.device),
               h('div.field', {}, h('span.muted', {}, 'Частота камеры · меняется на лету'), rate),
               ui.fpsHint,
+              check('holdFps', 'Держать частоту: укорачивать выдержку камеры', () => { if (!FL.prefs.holdFps) FL.releaseExposure(); }),
               h('button.btn', { onclick: async () => {
                 if (!isTauri()) return ctx.toast('Открыть файл можно только в приложении', { error: true });
                 const path = await open({ multiple: false, filters: [{ name: 'VRM', extensions: ['vrm'] }] });

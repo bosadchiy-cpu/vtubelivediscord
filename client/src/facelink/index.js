@@ -7,8 +7,8 @@ export const VSF_PORT = 39540;
 export const linkPort = () => +localStorage.vmcPort || 39539;
 
 function loadPrefs() {
-  try { return { ...defaults, toLink: true, toVsf: false, device: '', fps: 30, ...JSON.parse(localStorage.facelink || '{}') }; }
-  catch { return { ...defaults, toLink: true, toVsf: false, device: '', fps: 30 }; }
+  const base = { ...defaults, toLink: true, toVsf: false, device: '', fps: 30, holdFps: true };
+  try { return { ...base, ...JSON.parse(localStorage.facelink || '{}') }; } catch { return base; }
 }
 export const prefs = loadPrefs();
 // 1.0.9: the jaw threshold became a speech-sized dead zone (default 5%), older 10% hid small openings.
@@ -20,6 +20,44 @@ export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); 
 // mode: 'off' | 'loading' | 'camera' | 'demo'
 export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, camReal: 0, ms: 0, delegate: '', ui: null, error: '', poses: [], dropBusy: 0, dropRate: 0 };
 export const FPS_CHOICES = [15, 30, 60];
+/** Exposure (100 µs units, as MediaStreamTrack reports it) that still fits the frame interval, or null when
+ *  nothing needs to change. Auto-exposure measured on a real webcam: 62.5 ms per frame, so a promised
+ *  30 FPS arrived as 15; manual exposure up to ~31 ms gave a full 30. */
+export function exposureFor(settings, caps, fps) {
+  if (!caps?.exposureMode?.includes('manual') || !caps.exposureTime || !(settings?.exposureTime > 0)) return null;
+  const limit = Math.floor((10000 / fps) * 0.95);
+  if (settings.exposureTime <= limit) return null;
+  return Math.max(caps.exposureTime.min, Math.min(caps.exposureTime.max, limit));
+}
+let exposureTimer = null, exposureChanged = false, exposureBusy = false, exposureGaveUp = false;
+async function holdExposure() {
+  const track = stream?.getVideoTracks()[0];
+  if (!track || !prefs.holdFps || exposureBusy || exposureGaveUp) return;
+  const t = exposureFor(track.getSettings(), track.getCapabilities?.(), prefs.fps);
+  if (t == null) return;
+  // Cameras snap the time to their own steps, and some round up (the measured one only takes 2^n s:
+  // 31.6 ms became 62.5, 31.25 ms gave 30 FPS). Step down until the camera reports a time that fits.
+  const caps = track.getCapabilities(), limit = Math.floor((10000 / prefs.fps) * 0.95);
+  exposureBusy = true;
+  try {
+    for (let i = 0, v = t; i < 10; i++, v *= 0.9) {
+      await track.applyConstraints({ advanced: [{ exposureMode: 'manual' }, { exposureTime: Math.max(caps.exposureTime.min, v) }] });
+      await new Promise((r) => setTimeout(r, 250));
+      if (track.getSettings().exposureTime <= limit) break;
+    }
+    exposureChanged = true;
+    if (track.getSettings().exposureTime > limit) { exposureGaveUp = true; await releaseExposure(track); return; } // camera ignores it: stop trying
+    state.exposure = Math.round(track.getSettings().exposureTime / 10);
+    emit({ fps: state.fps });
+  } catch {} finally { exposureBusy = false; }
+}
+/** Hands exposure back to the camera (also when the option is switched off). */
+export async function releaseExposure(track = stream?.getVideoTracks()[0]) {
+  if (!exposureChanged || !track) return;
+  exposureChanged = false;
+  state.exposure = 0;
+  await track.applyConstraints({ advanced: [{ exposureMode: 'continuous' }] }).catch(() => {});
+}
 const videoConstraints = () => ({ width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: prefs.fps } });
 const reportCamFps = () => { state.camFps = Math.round(stream?.getVideoTracks()[0]?.getSettings().frameRate || 0); emit({ cam: state.camFps }); };
 
@@ -30,6 +68,7 @@ export async function setFps(n) {
   const track = stream?.getVideoTracks()[0];
   if (!track) return;
   await track.applyConstraints(videoConstraints()).catch(() => {});
+  await releaseExposure(track); // a new rate may allow a longer exposure: let auto settle, then check again
   reportCamFps();
 }
 const listeners = new Set();
@@ -121,7 +160,9 @@ export function stop(message = '', isError = false) {
   reader?.cancel().catch(() => {});
   reader = null;
   worker = null;
-  stream?.getTracks().forEach((t) => t.stop()); // releases the camera
+  clearInterval(exposureTimer);
+  const s = stream;
+  releaseExposure(s?.getVideoTracks()[0]).finally(() => s?.getTracks().forEach((t) => t.stop())); // releases the camera
   stream = null;
   busy = false;
   pending?.close();
@@ -178,6 +219,11 @@ export async function startCamera() {
     if (id !== runId) return source.getTracks().forEach((x) => x.stop());
     stream = source;
     reportCamFps();
+    // Auto-exposure settles within a second and follows the light: check now and every 3 s.
+    clearInterval(exposureTimer);
+    exposureGaveUp = false;
+    exposureTimer = setInterval(holdExposure, 3000);
+    setTimeout(holdExposure, 1200);
     stream.getVideoTracks()[0].onended = () => fail(id, 'Камера отключена.');
     spawn();
     worker.postMessage({ t: 'init' });

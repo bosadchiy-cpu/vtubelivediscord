@@ -3,10 +3,16 @@
 import { listen, emitTo } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getModel } from './api.js';
-import { createRenderer, DEFAULT_VIEW } from './render/index.js';
+import { createRenderer, DEFAULT_VIEW, clampView, viewControls } from './render/index.js';
 import { previewFrame, previewSchema } from './facelink/index.js';
 
-const VIEWS = { face: { cx: 0, cy: 0.9, h: 0.22 }, shoulders: { cx: 0, cy: 0.84, h: 0.42 }, waist: { cx: 0, cy: 0.74, h: 0.6 }, full: DEFAULT_VIEW };
+// Presets are offsets from the head bone (cy in model heights), so every model's face lands in frame.
+const OFFSETS = { face: [0.04, 0.22], shoulders: [-0.02, 0.42], waist: [-0.12, 0.6] };
+const presetView = (k) => {
+  const head = r?.capabilities.head ?? { cx: 0, cy: 0.86 };
+  return k === 'full' ? DEFAULT_VIEW : { cx: head.cx, cy: head.cy + (OFFSETS[k] ?? OFFSETS.shoulders)[0], h: (OFFSETS[k] ?? OFFSETS.shoulders)[1] };
+};
+const currentView = () => { if ($('frame').value === 'custom') try { return JSON.parse(localStorage.obsView); } catch {} return presetView($('frame').value === 'custom' ? 'shoulders' : $('frame').value); };
 const q = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
 const msg = (t) => { $('msg').textContent = t; };
@@ -20,7 +26,12 @@ $('bg').onchange = applyBg;
 let r = null, names = '', lastFrame = 0;
 const size = () => r?.resize(innerWidth, innerHeight);
 addEventListener('resize', size);
-$('frame').onchange = () => { localStorage.obsFrame = $('frame').value; r?.setView(VIEWS[$('frame').value]); };
+$('frame').onchange = () => { localStorage.obsFrame = $('frame').value; r?.setView(currentView()); };
+viewControls($('stage'), currentView, (v) => {
+  localStorage.obsView = JSON.stringify(v);
+  $('frame').value = localStorage.obsFrame = 'custom';
+  r?.setView(clampView(v));
+}, () => { $('frame').value = localStorage.obsFrame = 'shoulders'; return presetView('shoulders'); });
 
 try {
   const bytes = q.get('file') ? await invoke('read_model', { path: q.get('file') }) : await getModel(q.get('hash'));
@@ -28,7 +39,7 @@ try {
   $('stage').append(canvas);
   r = await createRenderer('vrm', canvas, bytes);
   size();
-  r.setView(VIEWS[$('frame').value]);
+  r.setView(currentView());
   msg('Ждём трекинг: включите камеру или тест на странице «Трекинг»');
   emitTo('main', 'obs-ready');
   addEventListener('beforeunload', () => emitTo('main', 'obs-closed'));
