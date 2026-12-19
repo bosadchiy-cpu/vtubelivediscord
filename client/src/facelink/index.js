@@ -18,7 +18,7 @@ if (!prefs.webcamRange) { prefs.brows = defaults.brows; prefs.expr = defaults.ex
 export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); worker?.postMessage({ t: 'settings', options: prefs }); };
 
 // mode: 'off' | 'loading' | 'camera' | 'demo'
-export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, ui: null, error: '', poses: [], dropBusy: 0, dropRate: 0 };
+export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, camReal: 0, ms: 0, delegate: '', ui: null, error: '', poses: [], dropBusy: 0, dropRate: 0 };
 export const FPS_CHOICES = [15, 30, 60];
 const videoConstraints = () => ({ width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: prefs.fps } });
 const reportCamFps = () => { state.camFps = Math.round(stream?.getVideoTracks()[0]?.getSettings().frameRate || 0); emit({ cam: state.camFps }); };
@@ -36,7 +36,7 @@ const listeners = new Set();
 export const subscribe = (fn) => (listeners.add(fn), () => listeners.delete(fn));
 const emit = (what) => listeners.forEach((fn) => fn(what));
 
-let worker = null, stream = null, reader = null, runId = 0, busy = false, prevSubmit = -1, frames = 0, stamp = 0, sendFailed = false, dropBusy = 0, dropRate = 0;
+let worker = null, stream = null, reader = null, runId = 0, busy = false, prevSubmit = -1, frames = 0, stamp = 0, sendFailed = false, dropBusy = 0, dropRate = 0, camFrames = 0, msSum = 0, pending = null;
 
 /** Ports the frames go to, or an error text when the choice cannot work. */
 export function targets() {
@@ -77,6 +77,7 @@ function spawn() {
     if (d.demoEnd) return stop('Тест завершён. Если аватар двигался, вывод настроен.');
     if (d.ready) {
       state.poses = d.poses;
+      state.delegate = d.delegate || '';
       state.mode = 'camera';
       worker.postMessage({ t: 'start', options: prefs });
       stamp = performance.now();
@@ -88,8 +89,17 @@ function spawn() {
     if (d.done) {
       busy = false;
       frames++;
+      msSum += d.ms || 0;
       const now = performance.now();
-      if (now - stamp >= 1000) { Object.assign(state, { fps: Math.round((frames * 1000) / (now - stamp)), dropBusy, dropRate }); stamp = now; frames = dropBusy = dropRate = 0; emit({ fps: state.fps }); }
+      if (now - stamp >= 1000) {
+        const k = 1000 / (now - stamp);
+        Object.assign(state, { fps: Math.round(frames * k), camReal: Math.round(camFrames * k), ms: frames ? Math.round(msSum / frames) : 0, dropBusy, dropRate });
+        stamp = now; frames = dropBusy = dropRate = camFrames = msSum = 0;
+        emit({ fps: state.fps });
+      }
+      // The freshest frame that arrived while the tracker was busy goes next, without waiting
+      // for the camera's next frame (that wait alone halved the rate when a frame took > 1/fps).
+      if (pending) { const p = pending; pending = null; busy = true; prevSubmit = now; worker.postMessage({ t: 'image', image: p }, [p]); }
     }
   };
 }
@@ -114,6 +124,8 @@ export function stop(message = '', isError = false) {
   stream?.getTracks().forEach((t) => t.stop()); // releases the camera
   stream = null;
   busy = false;
+  pending?.close();
+  pending = null;
   Object.assign(state, { mode: 'off', pose: '', fps: 0, camFps: 0, ui: null, error: isError ? message : '', info: isError ? '' : message });
   emit({ status: true });
 }
@@ -125,8 +137,8 @@ export const acceptFrame = (now, prev, fps) => now - prev >= (1000 / fps) * 0.6;
 // At most the chosen FPS, one frame in flight: the worker never queues stale frames.
 function submit(image, id) {
   if (id !== runId || !worker) return image.close();
-  if (busy) { dropBusy++; return image.close(); }
   if (!acceptFrame(performance.now(), prevSubmit, prefs.fps)) { dropRate++; return image.close(); }
+  if (busy) { if (pending) { dropBusy++; pending.close(); } pending = image; return; }
   busy = true;
   prevSubmit = performance.now();
   worker.postMessage({ t: 'image', image }, [image]);
@@ -140,6 +152,7 @@ async function read(id) {
   while (id === runId) {
     const { done, value } = await input.read();
     if (done) break;
+    camFrames++;
     submit(value, id);
   }
 }

@@ -6,6 +6,7 @@ import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 import { Motion, settings, poses } from './motion.js';
 
 let tracker = null,
+  delegate = '',
   previous = 0;
 let phase = 'off', // 'off' | 'camera' | 'demo'
   motion = new Motion(),
@@ -117,6 +118,7 @@ function tick() {
 }
 
 function detect(image) {
+  const t0 = performance.now();
   try {
     previous = Math.max(previous + 1, performance.now());
     const r = tracker.detectForVideo(image, previous),
@@ -132,7 +134,7 @@ function detect(image) {
         if (k !== '_neutral') frame[k[0].toUpperCase() + k.slice(1)] = score;
       if (phase === 'camera') motion.input(frame, performance.now());
     }
-    postMessage({ done: true, found: !!mat });
+    postMessage({ done: true, found: !!mat, ms: performance.now() - t0 });
   } catch (e) {
     postMessage({ error: String(e) });
   } finally {
@@ -144,9 +146,10 @@ self.onmessage = async ({ data: m }) => {
   try {
     if (m.t === 'init') {
       if (!tracker) {
-        const base = location.origin + '/facelink';
-        tracker = await FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(base), {
-          baseOptions: { modelAssetPath: base + '/face_landmarker.task', delegate: 'CPU' },
+        const base = location.origin + '/facelink', files = await FilesetResolver.forVisionTasks(base);
+        // GPU (WebGL2 in the worker) is several times faster per face; CPU stays as the fallback.
+        const make = (d) => FaceLandmarker.createFromOptions(files, {
+          baseOptions: { modelAssetPath: base + '/face_landmarker.task', delegate: d },
           runningMode: 'VIDEO',
           numFaces: 1,
           minFaceDetectionConfidence: 0.55,
@@ -154,8 +157,9 @@ self.onmessage = async ({ data: m }) => {
           outputFaceBlendshapes: true,
           outputFacialTransformationMatrixes: true,
         });
+        try { tracker = await make('GPU'); delegate = 'GPU'; } catch { tracker = await make('CPU'); delegate = 'CPU'; }
       }
-      postMessage({ ready: true, poses });
+      postMessage({ ready: true, poses, delegate });
       return;
     }
     if (m.t === 'image') return tracker ? detect(m.image) : m.image.close();
