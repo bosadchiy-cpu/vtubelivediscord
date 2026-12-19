@@ -294,8 +294,9 @@ export class Motion {
       if (SPEECH.test(k)) tau = 0.026 + 0.042 * gain;
       // MediaPipe fires stretch and dimples together with every smile; on the model that adds up to an
       // unnaturally wide mouth, so they fade as the smile grows.
-      // The ARKit smile shape at 100% is a cartoon-wide grin; 85% reads as a real smile.
-      if (k.startsWith('MouthSmile')) u *= 0.85;
+      // The ARKit smile shape past ~60% stretches the line cheek to cheek with creases at the corners
+      // (checked on Avatar_Link_v3 and 2.1). Ease in and stop at 60%: moderate smiles still show early.
+      if (k.startsWith('MouthSmile')) u = 0.6 * (1 - (1 - u) ** 1.5);
       if (/^Mouth(Stretch|Dimple)/.test(k)) u *= 1 - n[k.endsWith('Left') ? 'MouthSmileLeft' : 'MouthSmileRight'];
       // MediaPipe Tasks does not measure TongueOut.
       const live = /^(Brow|EyeBlink|JawOpen|MouthClose|Mouth(UpperUp|LowerDown|Funnel))/.test(k);

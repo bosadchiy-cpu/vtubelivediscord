@@ -170,7 +170,7 @@ test('camera noise at rest does not move the face', () => {
 test('an ordinary webcam smile triggers joy at default strength', () => {
   const b = webcam({ MouthSmileLeft: 0.4, MouthSmileRight: 0.38, CheekSquintLeft: 0.06, CheekSquintRight: 0.06, EyeSquintLeft: 0.3, EyeSquintRight: 0.15 });
   assert.ok(b.JoyFull > 0.3, 'joy ' + b.JoyFull.toFixed(2));
-  assert.ok(b.MouthSmileLeft > 0.5, 'live smile stays under the emotion');
+  assert.ok(b.MouthSmileLeft > 0.3 && b.MouthSmileLeft <= 0.6, 'live smile stays under the emotion, never cheek to cheek');
 });
 
 test('strong surprise is not sadness; a frown with raised inner brows is', () => {
@@ -324,4 +324,11 @@ test('uneven camera timing keeps the chosen rate (the old strict gap halved 30 F
   assert.ok(rate([25, 41.6], 30) > 29, '30 FPS camera with jitter');
   assert.ok(Math.abs(rate([16.7], 30) - 30) < 1, '60 FPS camera limited to 30');
   assert.ok(Math.abs(rate([33.3], 15) - 15) < 1, '30 FPS camera limited to 15');
+});
+
+test('the smile shape eases in and stops at 60%, where the ARKit grin starts to look stretched', () => {
+  const full = webcam({ MouthSmileLeft: 0.9, MouthSmileRight: 0.9 }, { auto: 0, expr: 200 });
+  assert.ok(full.MouthSmileLeft > 0.55 && full.MouthSmileLeft <= 0.6);
+  const mild = webcam({ MouthSmileLeft: 0.2, MouthSmileRight: 0.2 }, { auto: 0 });
+  assert.ok(mild.MouthSmileLeft > 0.25, 'a mild smile still shows ' + mild.MouthSmileLeft.toFixed(2));
 });
