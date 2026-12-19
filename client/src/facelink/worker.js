@@ -95,6 +95,7 @@ function tick() {
         learning: f.learning,
         autoPose: f.auto,
         autoWeight: f.autoWeight,
+        scores: f.scores,
         wait: f.wait,
         ok: f.ok,
         frames: count,

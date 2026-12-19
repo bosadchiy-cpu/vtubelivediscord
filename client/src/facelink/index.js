@@ -11,12 +11,14 @@ function loadPrefs() {
   catch { return { ...defaults, toLink: true, toVsf: false, device: '', fps: 30 }; }
 }
 export const prefs = loadPrefs();
+// 1.0.9: the jaw threshold became a speech-sized dead zone (default 5%), older 10% hid small openings.
+if (!prefs.speech109) { prefs.jaw = defaults.jaw; prefs.mouth = defaults.mouth; prefs.speech109 = true; try { localStorage.facelink = JSON.stringify(prefs); } catch {} }
 // 1.0.7: gains now act on webcam-sized ranges, so 150-200% from older versions would saturate on noise. Reset once.
 if (!prefs.webcamRange) { prefs.brows = defaults.brows; prefs.expr = defaults.expr; prefs.webcamRange = true; try { localStorage.facelink = JSON.stringify(prefs); } catch {} }
 export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); worker?.postMessage({ t: 'settings', options: prefs }); };
 
 // mode: 'off' | 'loading' | 'camera' | 'demo'
-export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, ui: null, error: '', poses: [] };
+export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, ui: null, error: '', poses: [], dropBusy: 0, dropRate: 0 };
 export const FPS_CHOICES = [15, 30, 60];
 const videoConstraints = () => ({ width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: prefs.fps } });
 const reportCamFps = () => { state.camFps = Math.round(stream?.getVideoTracks()[0]?.getSettings().frameRate || 0); emit({ cam: state.camFps }); };
@@ -34,7 +36,7 @@ const listeners = new Set();
 export const subscribe = (fn) => (listeners.add(fn), () => listeners.delete(fn));
 const emit = (what) => listeners.forEach((fn) => fn(what));
 
-let worker = null, stream = null, reader = null, runId = 0, busy = false, prevSubmit = -1, frames = 0, stamp = 0, sendFailed = false;
+let worker = null, stream = null, reader = null, runId = 0, busy = false, prevSubmit = -1, frames = 0, stamp = 0, sendFailed = false, dropBusy = 0, dropRate = 0;
 
 /** Ports the frames go to, or an error text when the choice cannot work. */
 export function targets() {
@@ -87,7 +89,7 @@ function spawn() {
       busy = false;
       frames++;
       const now = performance.now();
-      if (now - stamp >= 1000) { state.fps = Math.round((frames * 1000) / (now - stamp)); stamp = now; frames = 0; emit({ fps: state.fps }); }
+      if (now - stamp >= 1000) { Object.assign(state, { fps: Math.round((frames * 1000) / (now - stamp)), dropBusy, dropRate }); stamp = now; frames = dropBusy = dropRate = 0; emit({ fps: state.fps }); }
     }
   };
 }
@@ -116,9 +118,15 @@ export function stop(message = '', isError = false) {
   emit({ status: true });
 }
 
+/** Rate limit for camera frames. Cameras deliver unevenly (e.g. 25 / 41 ms at 30 FPS), so a strict
+ *  1000/fps gap dropped every other frame and halved processing to 15 FPS. Accept anything past
+ *  60% of the interval: a 60 FPS camera at a 30 FPS choice still gets every second frame. */
+export const acceptFrame = (now, prev, fps) => now - prev >= (1000 / fps) * 0.6;
 // At most the chosen FPS, one frame in flight: the worker never queues stale frames.
 function submit(image, id) {
-  if (id !== runId || !worker || busy || performance.now() - prevSubmit < 1000 / prefs.fps - 4) return image.close();
+  if (id !== runId || !worker) return image.close();
+  if (busy) { dropBusy++; return image.close(); }
+  if (!acceptFrame(performance.now(), prevSubmit, prefs.fps)) { dropRate++; return image.close(); }
   busy = true;
   prevSubmit = performance.now();
   worker.postMessage({ t: 'image', image }, [image]);

@@ -21,7 +21,8 @@ const ARKIT_FALLBACK = { JawOpen: ['aa'], EyeBlinkLeft: ['blinkLeft'], EyeBlinkR
 
 export async function createVrm(canvas, bytes) {
   const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+  // 2x supersampling on top of MSAA (~16 samples per pixel): thin lines like the mouth stay smooth.
+  renderer.setPixelRatio(Math.min(devicePixelRatio * 2, 3));
   renderer.setClearColor(0x000000, 0);
   const scene = new THREE.Scene();
   const light = new THREE.DirectionalLight(0xffffff, Math.PI);
@@ -33,6 +34,9 @@ export async function createVrm(canvas, bytes) {
   const gltf = await loader.parseAsync(bytes, '');
   const vrm = gltf.userData.vrm;
   if (!vrm) throw new Error('Файл не содержит VRM-модель');
+  // Anisotropic filtering keeps texture-drawn lines (mouth, lashes) crisp at an angle.
+  const aniso = renderer.capabilities.getMaxAnisotropy();
+  vrm.scene.traverse((o) => [o.material].flat().forEach((m) => m && Object.values(m).forEach((t) => { if (t?.isTexture) t.anisotropy = aniso; })));
   VRMUtils.removeUnnecessaryVertices(gltf.scene);
   VRMUtils.combineSkeletons(gltf.scene);
   const v0 = vrm.meta.metaVersion === '0';

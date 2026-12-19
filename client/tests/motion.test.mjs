@@ -12,7 +12,7 @@ test('closed mouth stays shut while eyebrows move and jaw signal stays under thr
   for (let t = 0; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.07 }, t);
   assert.equal(m.frames, null);
   for (let t = 1700; t < 3100; t += 20) {
-    m.input({ ...rest, BrowInnerUp: 1, JawOpen: 0.132 }, t);
+    m.input({ ...rest, BrowInnerUp: 1, JawOpen: 0.1 }, t);
     const a = m.tick(t);
     assert.equal(a.blends.JawOpen, 0);
     assert.equal(a.blends.SurprisedFull, 0);
@@ -20,7 +20,7 @@ test('closed mouth stays shut while eyebrows move and jaw signal stays under thr
   assert.ok(m.state.BrowInnerUp > 0.95, 'a full raise reaches the shape at the default 100% gain');
 });
 
-test('closed-mouth lip shapes pass while open-mouth ones wait for the jaw', () => {
+test('closed-mouth lip shapes and a toothy smile show without opening the jaw', () => {
   const m = new Motion();
   m.calibrate();
   for (let t = 0; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.04 }, t);
@@ -30,7 +30,7 @@ test('closed-mouth lip shapes pass while open-mouth ones wait for the jaw', () =
     b = m.tick(t).blends;
   }
   assert.ok(b.MouthPressLeft > 0.4 && b.MouthRollLower > 0.3 && b.MouthShrugUpper > 0.3, 'pressed / rolled / pouting lips show');
-  assert.equal(b.MouthUpperUpLeft, 0, 'upper-lip raise needs an open mouth');
+  assert.ok(b.MouthUpperUpLeft > 0.8, 'lips part for teeth even with the jaw closed');
   assert.equal(b.JawOpen, 0);
 });
 
@@ -129,9 +129,9 @@ test('lopsided smile is a smirk, frown with sneer is anger, a manual pose overri
 });
 
 test('expression gain amplifies mouth and eye shapes but not blink or jaw', () => {
-  const face = { MouthPucker: 0.12, EyeSquintLeft: 0.1, EyeBlinkLeft: 0.3 };
+  const face = { MouthShrugUpper: 0.08, EyeSquintLeft: 0.1, EyeBlinkLeft: 0.3 };
   const base = run(face), loud = run(face, { expr: 200 });
-  assert.ok(loud.MouthPucker > base.MouthPucker * 1.6);
+  assert.ok(loud.MouthShrugUpper > base.MouthShrugUpper * 1.6);
   assert.ok(loud.EyeSquintLeft > base.EyeSquintLeft * 1.6);
   assert.equal(loud.EyeBlinkLeft.toFixed(3), base.EyeBlinkLeft.toFixed(3));
   assert.equal(settings({ expr: 500 }).expr, 200);
@@ -170,7 +170,7 @@ test('camera noise at rest does not move the face', () => {
 test('an ordinary webcam smile triggers joy at default strength', () => {
   const b = webcam({ MouthSmileLeft: 0.4, MouthSmileRight: 0.38, CheekSquintLeft: 0.06, CheekSquintRight: 0.06, EyeSquintLeft: 0.3, EyeSquintRight: 0.15 });
   assert.ok(b.JoyFull > 0.3, 'joy ' + b.JoyFull.toFixed(2));
-  assert.ok(b.MouthSmileLeft > 0.6, 'live smile stays under the emotion');
+  assert.ok(b.MouthSmileLeft > 0.5, 'live smile stays under the emotion');
 });
 
 test('strong surprise is not sadness; a frown with raised inner brows is', () => {
@@ -288,4 +288,40 @@ test('v3: split brows, no generic inner brow, manual buttons go to the full Manu
   assert.ok(m.JoyManual > 0.99 && m.JoyFull < 0.01);
   const s = last({}, {}, 'JoyFull').blends;
   assert.ok(s.JoyFull > 0.99 && !('JoyManual' in s));
+});
+
+test('speech: small jaw movements and lip rounding reach the mouth quickly', () => {
+  const m = new Motion();
+  m.calibrate();
+  let t = 0;
+  for (; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.03 }, t);
+  // syllables every 150 ms: jaw 0.03 <-> 0.16, an "o" with funnel 0.15 in between
+  let lo = 1, hi = 0, funnel = 0;
+  for (; t < 3500; t += 33) {
+    const k = Math.floor(t / 150) % 3;
+    m.input({ ...rest, JawOpen: k === 1 ? 0.16 : 0.03, MouthFunnel: k === 2 ? 0.15 : 0 }, t);
+    for (let i = 0; i < 2; i++) { const b = m.tick(t + i * 16).blends; if (t > 2500) { hi = Math.max(hi, b.JawOpen); lo = Math.min(lo, b.JawOpen); funnel = Math.max(funnel, b.MouthFunnel); } }
+  }
+  assert.ok(hi > 0.5 && lo < 0.15, 'jaw swings ' + lo.toFixed(2) + '..' + hi.toFixed(2));
+  assert.ok(funnel > 0.4, 'o-shape without waiting for the jaw ' + funnel.toFixed(2));
+});
+
+test('stretch and dimples fade under a smile', () => {
+  const b = webcam({ MouthSmileLeft: 0.5, MouthSmileRight: 0.5, MouthStretchLeft: 0.2, MouthDimpleLeft: 0.12 });
+  assert.ok(b.MouthStretchLeft < 0.1 && b.MouthDimpleLeft < 0.1);
+  assert.ok(webcam({ MouthStretchLeft: 0.2 }).MouthStretchLeft > 0.8, 'a grimace without a smile still stretches');
+});
+
+test('a big squinting smile is joy, not gloating or irritation', () => {
+  const o = last({ MouthSmileLeft: 0.5, MouthSmileRight: 0.5, CheekSquintLeft: 0.1, CheekSquintRight: 0.1, EyeSquintLeft: 0.3, EyeSquintRight: 0.3, BrowDownLeft: 0.12, BrowDownRight: 0.12 }, { mapV3: true });
+  assert.equal(o.auto, 'JoyFull');
+  assert.ok(o.blends.GloatingLive < 0.05 && o.blends.IrritatedLive < 0.05, 'gloat ' + o.blends.GloatingLive.toFixed(2));
+});
+
+import { acceptFrame } from '../src/facelink/index.js';
+test('uneven camera timing keeps the chosen rate (the old strict gap halved 30 FPS to 15)', () => {
+  const rate = (gaps, fps) => { let t = 0, prev = -1e9, n = 0; for (let i = 0; i < 300; i++) { t += gaps[i % gaps.length]; if (acceptFrame(t, prev, fps)) { prev = t; n++; } } return (n * 1000) / t; };
+  assert.ok(rate([25, 41.6], 30) > 29, '30 FPS camera with jitter');
+  assert.ok(Math.abs(rate([16.7], 30) - 30) < 1, '60 FPS camera limited to 30');
+  assert.ok(Math.abs(rate([33.3], 15) - 15) < 1, '30 FPS camera limited to 15');
 });

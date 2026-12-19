@@ -16,12 +16,21 @@ const SLIDERS = [
   ['expr', 'Мимика: усиление', 200, 'Рот, щёки, глаза. 100% — как на лице, больше — заметнее'],
   ['auto', 'Авто-эмоции: сила', 100, 'Улыбка с прищуром → радость, нахмуренность → злость и т. д. 0% — выключено'],
   ['autoSens', 'Авто-эмоции: чувствительность', 200, 'Больше — эмоция включается от меньшего движения лица'],
+  ['mouth', 'Рот и речь: усиление', 200, 'Открытие рта, губы «О/У», зубы. Больше — рот заметнее при разговоре'],
   ['jaw', 'Порог открытия рта', 35, 'Если рот приоткрывается в тишине — увеличьте'],
   ['head', 'Движение головы', 100, ''],
   ['eyes', 'Движение глаз', 100, ''],
 ];
 const FLAGS = [['invertX', 'Поворот ↔ наоборот'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
 const TITLES = { SoftSmileLive: 'Лёгкая улыбка', LaughLive: 'Смех', CuriousLive: 'Интерес', IrritatedLive: 'Раздражение', GloatingLive: 'Злорадство', SuspiciousLive: 'Подозрение', DisapprovalLive: 'Неодобрение', PoutLive: 'Обида', SmirkLiveLeft: 'Ухмылка', SmirkLiveRight: 'Ухмылка', SkepticalLiveLeft: 'Недоверие', SkepticalLiveRight: 'Недоверие', SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть' };
+const EMOTIONS = [
+  ['soft', 'Лёгкая улыбка', 'слабая улыбка'], ['joy', 'Радость', 'улыбка + щёки + прищур'], ['laugh', 'Смех', 'радость + открытый рот'],
+  ['smirkL', 'Ухмылка ←', 'левый уголок выше'], ['smirkR', 'Ухмылка →', 'правый уголок выше'], ['doubtL', 'Недоверие ←', 'левая бровь выше'],
+  ['doubtR', 'Недоверие →', 'правая бровь выше'], ['curious', 'Интерес', 'брови вверх + лёгкая улыбка'], ['surprised', 'Удивление', 'брови вверх + глаза шире + рот открыт'],
+  ['irritated', 'Раздражение', 'брови вниз'], ['angry', 'Злость', 'брови вниз + нос'], ['gloating', 'Злорадство', 'брови вниз + улыбка без щёк'],
+  ['sorrow', 'Грусть', 'брови домиком + уголки вниз'], ['suspicious', 'Подозрение', 'прищур + поворот головы'], ['disapproval', 'Неодобрение', 'сжатые губы'],
+  ['pout', 'Обида', 'губы трубочкой'],
+];
 const METERS = { mouth: 'Рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция' };
 const PW = 360, PH = 480, PREVIEW_VIEW = { cx: 0, cy: 0.84, h: 0.42 };
 
@@ -167,6 +176,13 @@ FL.subscribe((e) => {
   if (!root) return;
   if (e.ui) {
     setMeters(e.ui);
+    const sc = e.ui.scores || {}, top = Math.max(0, ...Object.values(sc));
+    for (const row of ui.map) {
+      const x = sc[row.dataset.k] || 0, p = Math.round(100 * x) + '%';
+      row.querySelector('i').style.width = p;
+      row.querySelector('output').textContent = p;
+      row.classList.toggle('lead', x > 0.05 && x === top);
+    }
     ui.vautoWeight.textContent = e.ui.autoPose ? (TITLES[e.ui.autoPose] || e.ui.autoPose) + ' ' + Math.round(100 * e.ui.autoWeight) + '%' : '—';
     const t = FL.targets();
     ui.sent.textContent = e.ui.tx ? (t.list?.length ? 'VMC · отправка' : 'Только превью') : 'Пауза';
@@ -186,7 +202,9 @@ function fpsInfo() {
   ui.fpsHint.textContent = s.camFps && s.camFps < want - 1
     ? `Камера не отдаёт ${want} к/с в этом режиме — выберите меньшую частоту или другую камеру.`
     : s.fps && s.camFps && s.fps < s.camFps * 0.75
-      ? 'Кадров меньше, чем обещает камера: обычно мало света, и камера удлиняет выдержку. Добавьте света или выключите в настройках камеры «Low light compensation».'
+      ? (s.dropBusy > s.fps * 0.3
+        ? `Трекер не успевает: ${s.dropBusy} кадров/с пропущено, пока шла обработка. Закройте тяжёлые программы или выберите меньшую частоту.`
+        : 'Камера отдаёт меньше кадров, чем обещает: обычно мало света, и камера удлиняет выдержку. Добавьте света или выключите в настройках камеры «Low light compensation».')
       : '';
 }
 
@@ -265,7 +283,13 @@ function build() {
               h('button.btn', { onclick: openObs, title: 'Окно с аватаром на зелёном фоне: в OBS добавьте «Захват окна» и фильтр «Хромакей»' }, 'Окно для OBS'))),
           ui.profile, ui.returnModel, ui.msg),
         h('h2', {}, 'Сигналы'),
-        h('div.panel', {}, meters)),
+        h('div.panel', {}, meters),
+        h('h2', {}, 'Карта выражений'),
+        h('p.muted', { style: 'font-size:12px;margin-top:-4px' }, 'Сколько каждое сочетание набирает прямо сейчас. Эмоция включается, когда её полоса заметно выше остальных; порог двигает «Чувствительность».'),
+        h('div.panel.fl-meters', {}, ui.map = EMOTIONS.map(([k, title, recipe]) => {
+          const bar = h('i'), out = h('output', {}, '0%');
+          return h('div', { 'data-k': k, title: recipe }, h('span.muted', {}, title, ' ', out), h('div.progress', {}, bar), h('span.muted', { style: 'font-size:11px' }, recipe));
+        }))),
       h('div', {},
         h('h2', {}, 'Куда отправлять'),
         h('div.panel', {},

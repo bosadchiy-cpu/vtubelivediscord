@@ -16,9 +16,11 @@ const scale = (v, a, b) => clamp((v - a) / (b - a));
 // «Мой диапазон» replaces these with the ranges measured on the user's own face.
 export const PEAK = {
   BrowInnerUp: 0.3, BrowOuterUp: 0.2, BrowDown: 0.2, EyeWide: 0.12, EyeSquint: 0.25, CheekSquint: 0.1, CheekPuff: 0.15,
-  NoseSneer: 0.12, MouthSmile: 0.45, MouthFrown: 0.15, MouthPucker: 0.4, MouthPress: 0.25, MouthRoll: 0.25, MouthShrug: 0.25,
+  NoseSneer: 0.12, MouthSmile: 0.5, MouthFunnel: 0.3, MouthUpperUp: 0.3, MouthLowerDown: 0.3, MouthFrown: 0.15, MouthPucker: 0.4, MouthPress: 0.25, MouthRoll: 0.25, MouthShrug: 0.25,
   MouthStretch: 0.2, MouthDimple: 0.12, MouthLeft: 0.2, MouthRight: 0.2, JawForward: 0.12, JawLeft: 0.12, JawRight: 0.12,
 };
+// Lip shapes of speech: own gain («Рот»), fast response, no waiting for the jaw.
+const SPEECH = /^Mouth(Funnel|Pucker|UpperUp|LowerDown|Close|Press|Roll)/;
 const basePeak = (k) => PEAK[k] ?? PEAK[k.replace(/(Left|Right|Upper|Lower)$/, '')];
 export const ranged = channels.filter((k) => basePeak(k));
 // Extra groups of Avatar_Link_v3.vrm, sent only with the v3 profile (70 + 29 = 99 channels).
@@ -42,7 +44,8 @@ export const defaults = {
   expr: 100,
   auto: 60,
   autoSens: 100,
-  jaw: 10,
+  jaw: 5,
+  mouth: 120,
   head: 80,
   eyes: 60,
   invertX: false,
@@ -56,7 +59,7 @@ export function settings(data = {}) {
   const out = { ...defaults };
   for (const [k, d] of Object.entries(defaults)) {
     if (typeof d === 'boolean') out[k] = typeof data[k] === 'boolean' ? data[k] : d;
-    else if (Number.isFinite(data[k])) out[k] = clamp(data[k], 0, k === 'jaw' ? 35 : /^(brows|expr|autoSens)$/.test(k) ? 200 : 100);
+    else if (Number.isFinite(data[k])) out[k] = clamp(data[k], 0, k === 'jaw' ? 35 : /^(brows|expr|autoSens|mouth)$/.test(k) ? 200 : 100);
   }
   out.range = null;
   if (data.range && typeof data.range === 'object')
@@ -148,7 +151,7 @@ export class Motion {
     for (const k of ranged) {
       const peak = cfg.range?.[k] ?? basePeak(k);
       const dead = Math.min(peak * 0.4, Math.max(peak * 0.1, 1.5 * (this.noise[k] || 0)));
-      const g = (k.startsWith('Brow') ? cfg.brows : cfg.expr) / 100;
+      const g = (k.startsWith('Brow') ? cfg.brows : SPEECH.test(k) ? cfg.mouth : cfg.expr) / 100;
       n[k] = scale(v[k], dead, peak);
       stretched[k] = g > 0 ? scale(v[k], dead, dead + (peak - dead) / g) : 0;
     }
@@ -175,7 +178,8 @@ export class Motion {
       // Smile ladder: one intensity shared by light smile, joy and laughter (no stacking).
       const sym = 1 - scale(Math.abs(smileGap), 0.15, 0.45);
       const joyLevel = on(smile * 0.6 + cheek * 0.25 + squint * 0.15, 0.3, 0.65), laughShare = scale(jawN, 0.3, 0.65);
-      const frownLevel = on(browDown, 0.3, 0.65) * (1 - wide), sneerShare = scale(sneer, 0.15, 0.5);
+      // A big smile squints the eyes and MediaPipe then also reports lowered brows: that is not a frown.
+      const frownLevel = on(browDown, 0.3, 0.65) * (1 - wide) * (1 - 0.8 * joyLevel), sneerShare = scale(sneer, 0.15, 0.5);
       const smirk = on(Math.abs(smileGap), 0.3, 0.6) * scale(Math.max(n.MouthSmileLeft, n.MouthSmileRight), 0.2, 0.5) * (1 - jawN);
       const doubt = on(Math.abs(browGap), 0.3, 0.6) * (1 - browDown);
       const surprised = v.JawOpen > 0.2 ? on((browUp * 0.4 + wide * 0.3 + jawN * 0.3) * (1 - smile), 0.3, 0.6) : 0;
@@ -189,7 +193,7 @@ export class Motion {
         surprised,
         irritated: frownLevel * (1 - sneerShare) * (1 - smile),
         angry: frownLevel * sneerShare * (1 - smile),
-        gloating: frownLevel * scale(smile, 0.25, 0.55),
+        gloating: frownLevel * scale(smile, 0.25, 0.55) * (1 - cheek),
         // Sorrow needs the mouth corners down, so raised brows of surprise never read as sadness.
         sorrow: on((n.BrowInnerUp * 0.5 + frown * 0.5) * scale(frown, 0.1, 0.35) * (1 - browDown) * (1 - smile) * (1 - wide) * (1 - jawN), 0.25, 0.55),
         suspicious: on(squint, 0.35, 0.7) * scale(Math.abs(v.yaw), 0.08, 0.25) * (1 - smile) * (1 - frownLevel),
@@ -197,6 +201,10 @@ export class Motion {
         pout: on(n.MouthPucker * 0.6 + avg('MouthShrugUpper', 'MouthShrugLower') * 0.4, 0.45, 0.8) * (1 - jawN) * (1 - smile),
       });
     }
+    // Sharpen: the clearest emotion leads, weaker candidates fade fast (score ratio ^3), so the face
+    // shows one readable expression instead of a mix of half-recognised ones.
+    const scores = { ...emo }, best = Math.max(0, ...Object.values(emo));
+    if (best > 0) for (const e in emo) emo[e] *= (emo[e] / best) ** 3;
     const targets = autoTargets(MAP), want = {};
     for (const [e, x] of Object.entries(emo)) want[MAP[e]] = Math.max(want[MAP[e]] || 0, x);
     // v3 upper-face layers fade while blinking, so they never fight the closing lids.
@@ -226,7 +234,10 @@ export class Motion {
     // shapes it also drives; v3 layers have no mouth, so nothing is damped. Blink, gaze, jaw and
     // speech always stay at full strength.
     const free = clamp(1 - manualSum), freeExpr = v3 ? free : free * clamp(1 - softSum * 0.5);
-    const jaw = scale(v.JawOpen, cfg.jaw / 100, 0.58);
+    // Speech moves the jaw only 0.03-0.2 on a webcam, so the range is short and eased: small openings
+    // show, a wide-open mouth still saturates. Dead zone = the threshold slider or the camera noise.
+    const jawDead = Math.max(cfg.jaw / 100, 2 * (this.noise.JawOpen || 0)), jawGain = Math.max(cfg.mouth, 1) / 100;
+    const jaw = 1 - (1 - scale(v.JawOpen, jawDead, jawDead + (0.35 - jawDead) / jawGain)) ** 2;
     // A webcam estimates both irises noisily. Use one calibrated signed signal
     // per axis so opposing shapes cannot pull the eyes apart. Hold during blinks.
     const delta = (k) => (this.raw[k] ?? 0) - (this.zero[k] ?? 0);
@@ -279,12 +290,13 @@ export class Motion {
         u = jaw;
         tau = 0.026 + 0.042 * gain;
       }
-      if (k === 'MouthClose') {
-        u = Math.min(jaw, scale(v.MouthClose, 0.05, 0.7));
-        tau = 0.026 + 0.042 * gain;
-      }
-      // Only open-mouth shapes wait for the jaw; press, roll and shrug happen with the mouth closed.
-      if (/^Mouth(UpperUp|LowerDown|Funnel)/.test(k)) u *= scale(jaw, 0, 0.26);
+      if (k === 'MouthClose') u = Math.min(jaw, scale(v.MouthClose, 0.05, 0.7));
+      if (SPEECH.test(k)) tau = 0.026 + 0.042 * gain;
+      // MediaPipe fires stretch and dimples together with every smile; on the model that adds up to an
+      // unnaturally wide mouth, so they fade as the smile grows.
+      // The ARKit smile shape at 100% is a cartoon-wide grin; 85% reads as a real smile.
+      if (k.startsWith('MouthSmile')) u *= 0.85;
+      if (/^Mouth(Stretch|Dimple)/.test(k)) u *= 1 - n[k.endsWith('Left') ? 'MouthSmileLeft' : 'MouthSmileRight'];
       // MediaPipe Tasks does not measure TongueOut.
       const live = /^(Brow|EyeBlink|JawOpen|MouthClose|Mouth(UpperUp|LowerDown|Funnel))/.test(k);
       result[k] = (live ? free : freeExpr) * filter(k, u, ok ? tau : 0.12);
@@ -341,6 +353,7 @@ export class Motion {
       learned,
       auto: Object.keys(soft).reduce((a, b) => ((soft[b] || 0) > (soft[a] || 0) ? b : a), ''),
       autoWeight: Math.max(0, ...Object.values(soft)),
+      scores,
       wait: this.bad,
     };
   }
