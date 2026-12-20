@@ -342,3 +342,39 @@ test('exposure is shortened only when it does not fit the frame interval (real w
   assert.equal(exposureFor({ exposureTime: 625 }, { exposureMode: ['continuous'] }, 30), null, 'camera without manual exposure');
   assert.equal(exposureFor({}, caps, 30), null, 'no reported exposure');
 });
+
+// Mouth by voice: mic levels (dBFS per 20 ms) drive the speech opening; the camera barely sees the jaw.
+const talk = (opts, { db = 0, jaw = 0.05 } = {}) => {
+  const m = new Motion();
+  m.options = settings(opts);
+  m.calibrate();
+  let t = 0;
+  for (; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.04 }, t);
+  const quiet = [], speech = [];
+  for (; t < 6000; t += 20) {
+    const speaking = t >= 4000, syllable = speaking && t % 140 < 80;
+    m.voice(db + (syllable ? -24 : speaking ? -45 : -55 + Math.sin(t) * 2), t);
+    m.input({ ...rest, JawOpen: jaw }, t);
+    const o = m.tick(t).blends.JawOpen;
+    if (t > 2500 && t < 4000) quiet.push(o);
+    if (t > 4300) speech.push(o);
+  }
+  return { quiet: Math.max(...quiet), open: Math.max(...speech), dip: Math.min(...speech.slice(-20)) };
+};
+test('voice mode opens the mouth on syllables, closes it in pauses and between syllables', () => {
+  const r = talk({ voice: true });
+  assert.ok(r.quiet < 0.02, 'room noise keeps the mouth shut ' + r.quiet.toFixed(2));
+  assert.ok(r.open > 0.6, 'syllables open ' + r.open.toFixed(2));
+  assert.ok(r.dip < 0.35, 'gaps between syllables close ' + r.dip.toFixed(2));
+  const quietMic = talk({ voice: true }, { db: -20 });
+  assert.ok(quietMic.open > 0.6 && quietMic.quiet < 0.02, 'a mic 20 dB quieter still works without setup');
+  assert.ok(talk({ voice: false }).open < 0.05, 'off: the camera jaw decides, the mic is ignored');
+});
+test('voice mode still shows a wide-open silent mouth, and a dead mic falls back to closed', () => {
+  assert.ok(talk({ voice: true }, { db: -200, jaw: 0.5 }).quiet > 0.6);
+  const m = new Motion();
+  m.options = settings({ voice: true });
+  m.voice(-20, 0);
+  m.input({ ...rest, JawOpen: 0.05 }, 400);
+  assert.equal(m.tick(400).voice, 0, 'no level for 250 ms = silence');
+});

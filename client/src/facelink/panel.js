@@ -31,7 +31,7 @@ const EMOTIONS = [
   ['sorrow', 'Грусть', 'брови домиком + уголки вниз'], ['suspicious', 'Подозрение', 'прищур + поворот головы'], ['disapproval', 'Неодобрение', 'сжатые губы'],
   ['pout', 'Обида', 'губы трубочкой'],
 ];
-const METERS = { mouth: 'Рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция', hands: 'Руки в кадре' };
+const METERS = { mouth: 'Рот', voice: 'Голос → рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция', hands: 'Руки в кадре' };
 const PW = 360, PH = 480;
 // Head and shoulders, centred on the model's head bone; a dragged / zoomed framing is kept per model.
 const autoView = () => { const head = preview.r?.capabilities.head; return { cx: head?.cx ?? 0, cy: (head?.cy ?? 0.86) - 0.02, h: 0.42 }; };
@@ -226,6 +226,12 @@ async function fillCameras() {
     ui.device.replaceChildren(h('option', { value: '' }, 'Основная камера'), ...list.map((c) => h('option', { value: c.id }, c.label)));
     ui.device.value = list.some((c) => c.id === FL.prefs.device) ? FL.prefs.device : '';
   } catch {}
+  try {
+    const list = await FL.microphones();
+    if (!list.length) return;
+    ui.mic.replaceChildren(h('option', { value: '' }, 'Микрофон Windows по умолчанию'), ...list.map((c) => h('option', { value: c.id }, c.label)));
+    ui.mic.value = list.some((c) => c.id === FL.prefs.mic) ? FL.prefs.mic : '';
+  } catch {}
 }
 
 function build() {
@@ -257,6 +263,7 @@ function build() {
   ui.forget = h('button.btn', { onclick: () => FL.forgetRange(), title: 'Вернуть стандартный диапазон для веб-камеры' }, 'Сбросить диапазон');
   ui.demo = h('button.btn', { onclick: () => FL.startDemo(), title: '6 секунд тестовых движений без камеры' }, '▷ Тест без камеры');
   ui.device = h('select.input', { onchange: (e) => { p.device = e.target.value; FL.savePrefs(); } }, h('option', { value: '' }, 'Основная камера'));
+  ui.mic = h('select.input', { onchange: (e) => { p.mic = e.target.value; FL.savePrefs(); FL.voiceChanged(); } }, h('option', { value: '' }, 'Микрофон Windows по умолчанию'));
   ui.msg = h('p.muted', { role: 'status' }, '');
   ui.help = h('p.muted', { style: 'font-size:12px' }, '');
   ui.linkLabel = h('span', {}, '');
@@ -312,6 +319,10 @@ function build() {
         h('h2', {}, 'Профиль модели'),
         h('div.panel', {}, ui.v3 = check('mapV3', 'Модель Avatar Link v3 · расширенная мимика (99 каналов)', () => { preview.key = undefined; showPreview(); }),
           h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Включайте, только если Avatar_Link_v3.vrm стоит и в превью, и у получателя (VSeeFace, эфир). Меняется при выключенной камере.')),
+        h('h2', {}, 'Рот при речи'),
+        h('div.panel', {}, check('voice', 'Открывать рот по голосу (микрофон), а не по камере', () => FL.voiceChanged()),
+          h('label.field', {}, h('span.muted', {}, 'Микрофон'), ui.mic),
+          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Челюсть открывается по громкости речи, сама подстраивается под микрофон и шум комнаты. Губы, улыбка и эмоции остаются по камере; широко открытый рот без звука (удивление, зевок) камера тоже покажет. Ползунки «Рот и речь» и «Порог» работают и здесь. Звук никуда не передаётся. Без наушников рот откроет и звук из колонок.')),
         h('h2', {}, 'Плавность и мимика'),
         h('div.panel', {}, h('div.seg', { style: 'margin-bottom:10px' },
           h('button', { onclick: () => preset(100, 60), title: 'Чувствительность авто-эмоций 100%, сила 60%' }, 'Обычный'),

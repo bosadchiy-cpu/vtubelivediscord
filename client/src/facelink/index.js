@@ -7,7 +7,7 @@ export const VSF_PORT = 39540;
 export const linkPort = () => +localStorage.vmcPort || 39539;
 
 function loadPrefs() {
-  const base = { ...defaults, toLink: true, toVsf: false, device: '', fps: 30, holdFps: true };
+  const base = { ...defaults, toLink: true, toVsf: false, device: '', mic: '', fps: 30, holdFps: true };
   try { return { ...base, ...JSON.parse(localStorage.facelink || '{}') }; } catch { return base; }
 }
 export const prefs = loadPrefs();
@@ -157,6 +157,7 @@ export function stop(message = '', isError = false) {
     setTimeout(() => w.terminate(), 300);
   }
   runId++;
+  stopVoice();
   reader?.cancel().catch(() => {});
   reader = null;
   worker = null;
@@ -198,9 +199,66 @@ async function read(id) {
   }
 }
 
-export async function cameras() {
-  const list = await navigator.mediaDevices.enumerateDevices();
-  return list.filter((d) => d.kind === 'videoinput' && d.deviceId).map((d, i) => ({ id: d.deviceId, label: d.label || 'Камера ' + (i + 1) }));
+const devices = async (kind, name) => (await navigator.mediaDevices.enumerateDevices())
+  .filter((d) => d.kind === kind && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
+  .map((d, i) => ({ id: d.deviceId, label: d.label || name + ' ' + (i + 1) }));
+export const cameras = () => devices('videoinput', 'Камера');
+export const microphones = () => devices('audioinput', 'Микрофон');
+
+// ---------- mouth by voice: the microphone level, never the sound itself, goes to the tracker ----------
+// The worklet runs on the audio thread and posts one number (dBFS) per 20 ms straight to the worker.
+const LEVEL = `registerProcessor('level', class extends AudioWorkletProcessor {
+  constructor() { super(); this.sum = 0; this.n = 0; this.port.onmessage = (e) => { this.out = e.data; }; }
+  process([input]) {
+    const ch = input[0];
+    if (ch) { for (let i = 0; i < ch.length; i++) this.sum += ch[i] * ch[i]; this.n += ch.length; }
+    if (this.n >= sampleRate / 50) { this.out?.postMessage(10 * Math.log10(this.sum / this.n + 1e-12)); this.sum = 0; this.n = 0; }
+    return true;
+  }
+});`;
+let voice = null, voiceRun = 0;
+function stopVoice() {
+  voiceRun++;
+  voice?.stream.getTracks().forEach((t) => t.stop());
+  voice?.ctx.close().catch(() => {});
+  voice = null;
+}
+async function startVoice() {
+  stopVoice();
+  if (!prefs.voice || !worker) return;
+  const id = ++voiceRun, w = worker;
+  try {
+    // No auto gain: it would pump the quiet gaps between syllables up and keep the mouth open.
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { deviceId: prefs.mic ? { exact: prefs.mic } : undefined, autoGainControl: false, noiseSuppression: true, echoCancellation: false },
+    });
+    if (id !== voiceRun || w !== worker) return stream.getTracks().forEach((t) => t.stop());
+    const ctx = new AudioContext();
+    voice = { stream, ctx };
+    const url = URL.createObjectURL(new Blob([LEVEL], { type: 'text/javascript' }));
+    await ctx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
+    if (id !== voiceRun) return;
+    const node = new AudioWorkletNode(ctx, 'level', { numberOfOutputs: 0 });
+    const ch = new MessageChannel();
+    node.port.postMessage(ch.port1, [ch.port1]);
+    w.postMessage({ t: 'voice', port: ch.port2 }, [ch.port2]);
+    ctx.createMediaStreamSource(stream).connect(node);
+    await ctx.resume();
+    stream.getAudioTracks()[0].onended = () => { if (id === voiceRun) { stopVoice(); state.error = 'Микрофон отключён — рот снова по камере.'; emit({ status: true }); } };
+  } catch (e) {
+    if (id !== voiceRun) return;
+    stopVoice();
+    state.error = e.name === 'NotAllowedError' ? 'Доступ к микрофону запрещён: «Параметры Windows → Конфиденциальность → Микрофон». Рот пока по камере.'
+      : e.name === 'NotFoundError' || e.name === 'OverconstrainedError' ? 'Микрофон не найден. Выберите другой — рот пока по камере.'
+      : 'Не удалось открыть микрофон: ' + e.message;
+    emit({ status: true });
+  }
+}
+/** Switches the mouth source (or the microphone) on the fly. */
+export function voiceChanged() {
+  if (state.mode === 'off') return;
+  if (prefs.voice) startVoice();
+  else stopVoice();
 }
 
 export async function startCamera() {
@@ -227,6 +285,7 @@ export async function startCamera() {
     stream.getVideoTracks()[0].onended = () => fail(id, 'Камера отключена.');
     spawn();
     worker.postMessage({ t: 'init' });
+    startVoice();
   } catch (e) {
     fail(id, e.name === 'NotAllowedError' ? 'Доступ к камере запрещён. Разрешите его в окне запроса и в «Параметры Windows → Конфиденциальность → Камера».'
       : e.name === 'NotReadableError' ? 'Камера занята другой программой. Если это VSeeFace — выберите в нём камеру «[OpenSeeFace tracking]» и включите VMC receiver.'
@@ -243,6 +302,7 @@ export function startDemo() {
   spawn();
   Object.assign(state, { mode: 'demo', error: '', info: '' });
   worker.postMessage({ t: 'demo', options: prefs });
+  startVoice();
   emit({ status: true });
 }
 

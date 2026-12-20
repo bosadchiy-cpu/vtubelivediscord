@@ -54,6 +54,7 @@ export const defaults = {
   arms: true,
   reverseArms: false,
   hands: false, // webcam hand and finger tracking
+  voice: false, // speech opening of the mouth from the microphone instead of the camera
   range: null, // { channel: peak } measured by «Мой диапазон»
 };
 export function settings(data = {}) {
@@ -99,6 +100,18 @@ export class Motion {
     this.zero = {};
     this.noise = {};
     this.at = -Infinity;
+  }
+  /** Microphone level (dBFS of one ~20 ms block). Tracks the room noise (follows quiet moments in
+   *  ~0.3 s, creeps up 1.5 dB/s so speech never becomes "noise") and the speaking level (rises in ~0.4 s,
+   *  sinks 0.7 dB/s), so any mic gain works without calibration. */
+  voice(db, now) {
+    if (!Number.isFinite(db)) return;
+    const dt = clamp((now - (this.vAt ?? now)) / 1000, 0, 0.5), f = this.vFloor ?? db;
+    this.vFloor = clamp(db < f ? f + (db - f) * -Math.expm1(-dt / 0.3) : f + Math.min(db - f, 1.5 * dt), -100, -40);
+    const p = Math.max(this.vPeak ?? this.vFloor + 25, this.vFloor + 20);
+    this.vPeak = db > p ? p + (db - p) * -Math.expm1(-dt / 0.4) : Math.max(p - 0.7 * dt, this.vFloor + 20);
+    this.vDb = db;
+    this.vAt = now;
   }
   /** Starts measuring this face's range: for 8 s the strongest movement of every channel is kept. */
   learn(now) {
@@ -238,7 +251,17 @@ export class Motion {
     // Speech moves the jaw only 0.03-0.2 on a webcam, so the range is short and eased: small openings
     // show, a wide-open mouth still saturates. Dead zone = the threshold slider or the camera noise.
     const jawDead = Math.max(cfg.jaw / 100, 2 * (this.noise.JawOpen || 0)), jawGain = Math.max(cfg.mouth, 1) / 100;
-    const jaw = 1 - (1 - scale(v.JawOpen, jawDead, jawDead + (0.35 - jawDead) / jawGain)) ** 2;
+    let jaw = 1 - (1 - scale(v.JawOpen, jawDead, jawDead + (0.35 - jawDead) / jawGain)) ** 2, talk = 0;
+    if (cfg.voice) {
+      // Speech opening from the microphone: loud syllables open, the dips between them close. The window
+      // sits under the speaking level; the threshold slider adds dB above the room noise. The camera
+      // still opens the mouth when it is clearly wide open (surprise, yawn), which speech never reaches.
+      if (now - (this.vAt ?? -Infinity) < 250) {
+        const lo = Math.max(this.vFloor + 8 + cfg.jaw * 0.6, this.vPeak - 22 / jawGain);
+        talk = scale(this.vDb, lo, Math.max(lo + 3, this.vPeak - 3));
+      }
+      jaw = Math.max(talk, 1 - (1 - scale(v.JawOpen, 0.25, 0.55)) ** 2);
+    }
     // A webcam estimates both irises noisily. Use one calibrated signed signal
     // per axis so opposing shapes cannot pull the eyes apart. Hold during blinks.
     const delta = (k) => (this.raw[k] ?? 0) - (this.zero[k] ?? 0);
@@ -356,6 +379,7 @@ export class Motion {
       auto: Object.keys(soft).reduce((a, b) => ((soft[b] || 0) > (soft[a] || 0) ? b : a), ''),
       autoWeight: Math.max(0, ...Object.values(soft)),
       scores,
+      voice: talk,
       wait: this.bad,
     };
   }

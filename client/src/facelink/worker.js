@@ -143,6 +143,7 @@ function tick() {
         smile: Math.max(b.MouthSmileLeft, b.MouthSmileRight),
         blink: Math.max(b.EyeBlinkLeft, b.EyeBlinkRight),
         hands: motion.options.hands ? hands.count / 2 : 0,
+        voice: f.voice,
       },
     });
   }
@@ -215,6 +216,8 @@ self.onmessage = async ({ data: m }) => {
     if (m.t === 'start') return begin('camera', m.options);
     if (m.t === 'demo') return begin('demo', m.options);
     if (m.t === 'stop') return stop();
+    // Microphone levels come straight from the audio thread, so they keep flowing while the window is hidden.
+    if (m.t === 'voice') { m.port.onmessage = (e) => motion.voice(e.data, performance.now()); return; }
     if (m.t === 'settings') { motion.options = settings(m.options || {}); if (motion.options.hands && phase !== 'off') ensureHands(); }
     if (phase !== 'camera') return;
     if (m.t === 'calibrate') motion.calibrate();
