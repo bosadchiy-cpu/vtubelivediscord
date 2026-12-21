@@ -370,11 +370,20 @@ test('voice mode opens the mouth on syllables, closes it in pauses and between s
   assert.ok(quietMic.open > 0.6 && quietMic.quiet < 0.02, 'a mic 20 dB quieter still works without setup');
   assert.ok(talk({ voice: false }).open < 0.05, 'off: the camera jaw decides, the mic is ignored');
 });
-test('voice mode still shows a wide-open silent mouth, and a dead mic falls back to closed', () => {
+test('voice mode still shows a wide-open silent mouth, and a dead mic gives the mouth back to the camera', () => {
   assert.ok(talk({ voice: true }, { db: -200, jaw: 0.5 }).quiet > 0.6);
-  const m = new Motion();
-  m.options = settings({ voice: true });
-  m.voice(-20, 0);
-  m.input({ ...rest, JawOpen: 0.05 }, 400);
-  assert.equal(m.tick(400).voice, 0, 'no level for 250 ms = silence');
+  const run = (opts, mic) => {
+    const m = new Motion();
+    m.options = settings(opts);
+    m.calibrate();
+    let t = 0, o;
+    for (; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.04 }, t);
+    if (mic) m.voice(-20, t); // one level, then the mic dies
+    for (; t < 3000; t += 20) { m.input({ ...rest, JawOpen: 0.15 }, t); o = m.tick(t); }
+    return o;
+  };
+  const camera = run({ voice: false }).blends.JawOpen, dead = run({ voice: true }, true);
+  assert.ok(camera > 0.3, 'speech-sized camera jaw opens the mouth');
+  assert.equal(dead.voice, 0);
+  assert.ok(Math.abs(dead.blends.JawOpen - camera) < 0.01, 'dead mic: same as camera mode');
 });

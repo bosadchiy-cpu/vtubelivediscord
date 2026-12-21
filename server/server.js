@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { WebSocketServer } from 'ws';
 
@@ -12,6 +13,8 @@ const DATA = process.env.DATA_DIR || './data';
 const MAX_MODEL = 200 * 1024 * 1024;
 const MAX_THUMB = 512 * 1024;
 const MAX_MODELS_PER_USER = 30;
+const MAX_BYTES_PER_USER = 1024 * 1024 * 1024; // all of one account's models together
+fs.rmSync(path.join(DATA, 'tmp'), { recursive: true, force: true }); // uploads cut off by a restart
 for (const d of ['models', 'thumbs', 'tmp']) fs.mkdirSync(path.join(DATA, d), { recursive: true });
 
 const db = new DatabaseSync(path.join(DATA, 'db.sqlite'));
@@ -37,7 +40,9 @@ async function hashPass(p) {
   const salt = crypto.randomBytes(16);
   return salt.toString('hex') + ':' + (await scrypt(p, salt, 32)).toString('hex');
 }
-async function checkPass(p, stored) {
+// Same work for an unknown tag as for a wrong password, so timing does not reveal which tags exist.
+const DUMMY = '00000000000000000000000000000000:' + '0'.repeat(64);
+async function checkPass(p, stored = DUMMY) {
   const [salt, h] = stored.split(':');
   const got = await scrypt(p, Buffer.from(salt, 'hex'), 32);
   return crypto.timingSafeEqual(got, Buffer.from(h, 'hex'));
@@ -118,23 +123,25 @@ async function readJson(req) {
   try { return JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch { fail(400, 'Неверный JSON'); }
 }
 // Streams the body to a temp file, hashing as it goes; enforces the size cap while reading.
+// pipeline() tears every stream down on any error (client abort, full disk), so nothing leaks or crashes.
 async function receiveFile(req, max) {
   if (+req.headers['content-length'] > max) fail(413, 'Файл слишком большой');
   const tmp = path.join(DATA, 'tmp', crypto.randomUUID());
-  const out = fs.createWriteStream(tmp);
   const hash = crypto.createHash('sha256');
   let size = 0; let head = Buffer.alloc(0);
   try {
-    for await (const c of req) {
-      size += c.length;
-      if (size > max) fail(413, 'Файл слишком большой');
-      if (head.length < 4) head = Buffer.concat([head, c.subarray(0, 4)]);
-      hash.update(c);
-      if (!out.write(c)) await new Promise((r) => out.once('drain', r));
-    }
-    await new Promise((r, j) => out.end((e) => (e ? j(e) : r())));
+    await pipeline(req, async function* (src) {
+      for await (const c of src) {
+        size += c.length;
+        if (size > max) fail(413, 'Файл слишком большой');
+        if (head.length < 4) head = Buffer.concat([head, c.subarray(0, 4)]);
+        hash.update(c);
+        yield c;
+      }
+    }, fs.createWriteStream(tmp));
   } catch (e) {
-    out.destroy(); fs.rmSync(tmp, { force: true }); throw e;
+    fs.rmSync(tmp, { force: true });
+    throw e instanceof HttpError ? e : e.code === 'ENOSPC' ? new HttpError(507, 'На сервере закончилось место') : e;
   }
   return { tmp, size, head, hash: hash.digest('hex') };
 }
@@ -142,9 +149,10 @@ function serveFile(res, file, type) {
   fs.stat(file, (err, s) => {
     if (err) return send(res, 404, { error: 'Нет файла' });
     res.writeHead(200, { ...CORS, 'Content-Type': type, 'Content-Length': s.size, 'Cache-Control': 'private, max-age=31536000, immutable' });
-    fs.createReadStream(file).pipe(res);
+    pipeline(fs.createReadStream(file), res).catch(() => res.destroy()); // client gone or file deleted meanwhile
   });
 }
+const usedBytes = (uid, except = '') => q('SELECT COALESCE(SUM(size), 0) AS n FROM models WHERE owner = ? AND hash != ?').get(uid, except).n;
 const canReadModel = (uid, hash) =>
   q('SELECT owner FROM models WHERE hash = ?').all(hash).some((r) => r.owner === uid || areFriends(uid, r.owner));
 
@@ -177,7 +185,7 @@ async function route(req, res, url, ip) {
     }
     const t = String(b.tag ?? '').trim().match(/^(.+)#(\d{1,4})$/);
     const u = t && q('SELECT * FROM users WHERE name = ? COLLATE NOCASE AND disc = ?').get(t[1], +t[2]);
-    if (!u || !(await checkPass(pass, u.pass))) fail(401, 'Неверный тег или пароль');
+    if (!(await checkPass(pass, u?.pass)) || !u) fail(401, 'Неверный тег или пароль');
     return send(res, 200, { token: newSession(u.id), user: pub(u) });
   }
 
@@ -199,10 +207,12 @@ async function route(req, res, url, ip) {
     })));
   }
   if (m === 'POST' && p === '/api/friends') {
+    if (limited(ip + ' friends', 60)) fail(429, 'Слишком много запросов, подождите');
     const t = String((await readJson(req)).tag ?? '').trim().match(/^(.+)#(\d{1,4})$/);
     const u = t && q('SELECT * FROM users WHERE name = ? COLLATE NOCASE AND disc = ?').get(t[1], +t[2]);
     if (!u) fail(404, 'Пользователь с таким тегом не найден');
     if (u.id === me.id) fail(400, 'Это ваш собственный тег');
+    if (areFriends(me.id, u.id)) return send(res, 200, { status: 'friend' });
     const theirs = q('SELECT status FROM friends WHERE a = ? AND b = ?').get(u.id, me.id);
     if (theirs) q("UPDATE friends SET status = 'ok' WHERE a = ? AND b = ?").run(u.id, me.id);
     else q("INSERT OR IGNORE INTO friends VALUES(?, ?, 'pending')").run(me.id, u.id);
@@ -232,8 +242,16 @@ async function route(req, res, url, ip) {
     const name = String(url.searchParams.get('name') ?? '').trim().slice(0, 64) || 'Модель';
     if (!MAGIC[kind]) fail(400, 'Неизвестный формат');
     if (q('SELECT COUNT(*) AS n FROM models WHERE owner = ?').get(me.id).n >= MAX_MODELS_PER_USER) fail(400, `Не больше ${MAX_MODELS_PER_USER} моделей`);
+    const full = 'Место для моделей закончилось (1 ГБ на аккаунт). Удалите ненужные модели.';
+    if (usedBytes(me.id) + (+req.headers['content-length'] || 0) > MAX_BYTES_PER_USER) fail(400, full);
     const f = await receiveFile(req, MAX_MODEL);
     if (f.head.toString('latin1') !== MAGIC[kind]) { fs.rmSync(f.tmp, { force: true }); fail(400, 'Файл не похож на модель этого формата'); }
+    // Checked again after the upload: parallel uploads all passed the first check.
+    const again = q('SELECT COUNT(*) AS n FROM models WHERE owner = ? AND hash != ?').get(me.id, f.hash).n;
+    if (again >= MAX_MODELS_PER_USER || usedBytes(me.id, f.hash) + f.size > MAX_BYTES_PER_USER) {
+      fs.rmSync(f.tmp, { force: true });
+      fail(400, again >= MAX_MODELS_PER_USER ? `Не больше ${MAX_MODELS_PER_USER} моделей` : full);
+    }
     const dest = path.join(DATA, 'models', f.hash);
     if (fs.existsSync(dest)) fs.rmSync(f.tmp, { force: true }); else fs.renameSync(f.tmp, dest);
     q('INSERT OR REPLACE INTO models VALUES(?,?,?,?,?,?)').run(me.id, f.hash, kind, name, f.size, Date.now());
@@ -267,14 +285,18 @@ async function route(req, res, url, ip) {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress).split(',')[0].trim();
+  // The proxy (Traefik) appends the address it saw; anything before it was sent by the client and can be forged.
+  const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress).split(',').at(-1).trim();
   try { await route(req, res, url, ip); }
   catch (e) {
     if (!(e instanceof HttpError)) console.error(e);
-    if (!res.headersSent) send(res, e.code ?? 500, { error: e instanceof HttpError ? e.message : 'Ошибка сервера' });
+    // An unread request body would otherwise be taken for the next request on this connection.
+    if (!res.headersSent) send(res, e.code ?? 500, { error: e instanceof HttpError ? e.message : 'Ошибка сервера' }, req.complete ? {} : { Connection: 'close' });
     else res.destroy();
   }
 });
+// Large models over slow uplinks take longer than Node's default 5 minutes; headersTimeout still guards idle sockets.
+server.requestTimeout = 60 * 60_000;
 
 // ---------- websocket ----------
 // Text = JSON control, binary = tracking frames relayed untouched to watchers.
@@ -287,6 +309,7 @@ server.on('upgrade', (req, sock, head) => {
 wss.on('connection', (ws) => {
   ws.user = null; ws.watching = null; ws.alive = true;
   ws.on('pong', () => { ws.alive = true; });
+  ws.on('error', () => ws.terminate()); // oversized or malformed frames: drop this client, never the server
   const authTimer = setTimeout(() => ws.user || ws.close(4001, 'auth'), 5000);
 
   ws.on('message', (data, isBinary) => {
@@ -298,6 +321,7 @@ wss.on('connection', (ws) => {
       return;
     }
     let msg; try { msg = JSON.parse(data); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
     if (uid == null) {
       const u = msg.t === 'auth' && userByToken(String(msg.token));
       if (!u) return ws.close(4001, 'auth');
@@ -373,6 +397,13 @@ setInterval(() => {
     ws.alive = false; ws.ping();
   }
 }, 30_000).unref();
+
+// Redeploy: tell clients to reconnect instead of letting Docker kill the process.
+process.on('SIGTERM', () => {
+  for (const ws of wss.clients) ws.close(1012, 'restart');
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
+});
 
 server.listen(PORT, () => console.log(`avatar-link server on :${server.address().port}`));
 export { server };

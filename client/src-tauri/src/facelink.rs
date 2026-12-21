@@ -97,7 +97,10 @@ static SOCKET: OnceLock<UdpSocket> = OnceLock::new();
 pub fn vmc_send(frame: Frame, time: f32, targets: Vec<(u16, bool)>) -> Result<(), String> {
     let sock = match SOCKET.get() {
         Some(s) => s,
-        None => SOCKET.get_or_init(|| UdpSocket::bind("127.0.0.1:0").expect("bind loopback UDP")),
+        None => {
+            let s = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("не удалось открыть UDP: {e}"))?;
+            SOCKET.get_or_init(|| s)
+        }
     };
     for (port, full) in targets {
         if port < 1024 {

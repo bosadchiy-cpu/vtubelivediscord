@@ -3,7 +3,12 @@
 mod facelink;
 mod stream;
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    path::{Component, Path},
+};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -12,44 +17,77 @@ use tauri::{
 
 const LIVE2D_EXT: [&str; 6] = ["json", "moc3", "png", "jpg", "jpeg", "webp"];
 
-/// Returns the model bytes to upload: a .vrm as-is, a Live2D model folder zipped (only the files a renderer needs).
-#[tauri::command]
+const MAX_MODEL: u64 = 200 * 1024 * 1024; // the server's limit
+
+/// Returns the model bytes to upload: a .vrm as-is, a Live2D model zipped (only the files its model3.json uses).
+/// async: runs off the main thread, so reading a big file never freezes the windows.
+#[tauri::command(async)]
 fn read_model(path: String) -> Result<tauri::ipc::Response, String> {
     let p = Path::new(&path);
     let lower = path.to_lowercase();
     let bytes = if lower.ends_with(".vrm") {
+        if fs::metadata(p).map_err(|e| e.to_string())?.len() > MAX_MODEL {
+            return Err("Модель больше 200 МБ".into());
+        }
         fs::read(p).map_err(|e| e.to_string())?
     } else if lower.ends_with(".model3.json") {
-        zip_dir(p.parent().ok_or("Неверный путь")?).map_err(|e| e.to_string())?
+        zip_model(p)?
     } else {
         return Err("Выберите файл .vrm или .model3.json".into());
     };
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-fn zip_dir(root: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use zip::{write::SimpleFileOptions, CompressionMethod};
-    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for e in fs::read_dir(&dir)? {
-            let path = e?.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
-            if !LIVE2D_EXT.contains(&ext.as_str()) {
-                continue;
-            }
-            // Images are already compressed: store them to save CPU.
-            let method = if ext == "json" || ext == "moc3" { CompressionMethod::Deflated } else { CompressionMethod::Stored };
-            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-            w.start_file(rel, SimpleFileOptions::default().compression_method(method))?;
-            w.write_all(&fs::read(&path)?)?;
-        }
+/// Files a model3.json refers to (moc, textures, physics, pose, display info, expressions, motions),
+/// relative to its folder. Only plain relative paths: nothing absolute, no "..".
+fn model_files(json: &serde_json::Value) -> BTreeSet<String> {
+    let r = &json["FileReferences"];
+    let mut out: Vec<&str> = ["Moc", "Physics", "Pose", "DisplayInfo", "UserData"].iter().filter_map(|k| r[k].as_str()).collect();
+    out.extend(r["Textures"].as_array().into_iter().flatten().filter_map(|t| t.as_str()));
+    out.extend(r["Expressions"].as_array().into_iter().flatten().filter_map(|e| e["File"].as_str()));
+    for list in r["Motions"].as_object().into_iter().flat_map(|m| m.values()) {
+        out.extend(list.as_array().into_iter().flatten().filter_map(|x| x["File"].as_str()));
     }
-    Ok(w.finish()?.into_inner())
+    out.into_iter()
+        .map(|s| s.replace('\\', "/"))
+        .filter(|s| !s.is_empty() && Path::new(s).components().all(|c| matches!(c, Component::Normal(_))))
+        .filter(|s| LIVE2D_EXT.iter().any(|e| s.to_lowercase().ends_with(&format!(".{e}"))))
+        .collect()
+}
+
+/// Zips the model3.json and exactly the files it uses: never the rest of the folder, which may be
+/// Downloads or Desktop with the user's own files.
+fn zip_model(model: &Path) -> Result<Vec<u8>, String> {
+    use zip::{write::SimpleFileOptions, CompressionMethod};
+    let root = model.parent().ok_or("Неверный путь")?;
+    let text = fs::read_to_string(model).map_err(|e| e.to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|_| "Файл .model3.json повреждён")?;
+    let refs = model_files(&json);
+    if !refs.iter().any(|f| f.to_lowercase().ends_with(".moc3")) {
+        return Err("В .model3.json нет ссылки на файл .moc3".into());
+    }
+    let name = model.file_name().and_then(|n| n.to_str()).ok_or("Неверный путь")?.to_string();
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut total = 0u64;
+    let err = |e: zip::result::ZipError| e.to_string();
+    for rel in std::iter::once(&name).chain(refs.iter()) {
+        let Ok(bytes) = fs::read(root.join(rel)) else {
+            if rel.to_lowercase().ends_with(".moc3") || rel == &name {
+                return Err(format!("Не найден файл модели: {rel}"));
+            }
+            continue; // a missing motion or expression should not block the upload
+        };
+        total += bytes.len() as u64;
+        if total > MAX_MODEL {
+            return Err("Модель больше 200 МБ".into());
+        }
+        // Images are already compressed: store them to save CPU.
+        let packed = rel.ends_with(".json") || rel.to_lowercase().ends_with(".moc3");
+        let method = if packed { CompressionMethod::Deflated } else { CompressionMethod::Stored };
+        w.start_file(rel.as_str(), SimpleFileOptions::default().compression_method(method)).map_err(err)?;
+        w.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(w.finish().map_err(err)?.into_inner())
 }
 
 /// "Always on top" that also beats the taskbar. The taskbar is a topmost window too, and activating
@@ -105,6 +143,8 @@ fn show_main(app: &AppHandle) {
 
 fn main() {
     tauri::Builder::default()
+        // A second launch (shortcut clicked while the app sits in the tray) just shows the running one.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .manage(stream::Streams::default())
         .invoke_handler(tauri::generate_handler![read_model, set_on_top, facelink::vmc_send, stream::start_stream, stream::stop_stream])
@@ -152,4 +192,30 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("failed to run Avatar Link");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn model_zip_takes_only_referenced_files_inside_the_folder() {
+        let j = serde_json::json!({ "FileReferences": {
+            "Moc": "m.moc3", "Textures": ["tex/0.png", "../secret.png", "C:/Users/x/a.png"],
+            "Physics": "p.physics3.json", "Expressions": [{ "File": "e\\smile.exp3.json" }],
+            "Motions": { "Idle": [{ "File": "mo/idle.motion3.json", "Sound": "v.wav" }] } } });
+        let f = model_files(&j);
+        assert_eq!(f.into_iter().collect::<Vec<_>>(), ["e/smile.exp3.json", "m.moc3", "mo/idle.motion3.json", "p.physics3.json", "tex/0.png"]);
+
+        let dir = std::env::temp_dir().join(format!("al-zip-{}", std::process::id()));
+        fs::create_dir_all(dir.join("tex")).unwrap();
+        fs::write(dir.join("m.model3.json"), j.to_string()).unwrap();
+        fs::write(dir.join("m.moc3"), b"MOC3").unwrap();
+        fs::write(dir.join("tex/0.png"), b"png").unwrap();
+        fs::write(dir.join("private.png"), b"photo").unwrap();
+        let zip = zip_model(&dir.join("m.model3.json")).unwrap();
+        let names: Vec<String> = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap().file_names().map(String::from).collect();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(names.contains(&"m.model3.json".to_string()) && names.contains(&"m.moc3".to_string()) && names.contains(&"tex/0.png".to_string()));
+        assert!(!names.iter().any(|n| n.contains("private")), "{names:?}");
+    }
 }

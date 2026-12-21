@@ -5,7 +5,7 @@ import { emitTo, listen } from '@tauri-apps/api/event';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { open } from '@tauri-apps/plugin-dialog';
 import { h } from '../dom.js';
-import { getModel } from '../api.js';
+import { getModel, session } from '../api.js';
 import { createRenderer, clampView, viewControls } from '../render/index.js';
 import { defaults, poses, v3extra } from './motion.js';
 import * as FL from './index.js';
@@ -114,7 +114,7 @@ function targetsHelp() {
   const p = FL.prefs, port = FL.linkPort();
   if (!p.toLink && !p.toVsf) return 'Вывод выключен: аватар двигается только в превью.';
   const lines = [];
-  if (p.toLink) lines.push(`Avatar Link получает мимику сам (порт ${port}). Эфир запускается отдельно на странице «Эфир».`);
+  if (p.toLink) lines.push(session.token ? `Avatar Link получает мимику сам (порт ${port}). Эфир запускается отдельно на странице «Эфир».` : `Avatar Link получает мимику сам (порт ${port}). Чтобы показывать аватар друзьям, войдите в аккаунт: эфир запускается на странице «Эфир».`);
   if (p.toVsf) lines.push(`VSeeFace: Settings → General settings → OSC/VMC → VMC receiver, порт ${FL.VSF_PORT}. Камеру в VSeeFace не выбирайте — её использует Avatar Link.`);
   if (p.toLink && p.toVsf) lines.push(`Отправку VMC из VSeeFace (Send data) выключите, иначе на порт ${port} придут два источника.`);
   else if (p.toVsf) lines.push(`Чтобы мимика шла в эфир через VSeeFace, включите в нём Send data на порт ${port}.`);
@@ -222,9 +222,10 @@ function fpsInfo() {
 async function fillCameras() {
   try {
     const list = await FL.cameras();
-    if (!list.length) return;
-    ui.device.replaceChildren(h('option', { value: '' }, 'Основная камера'), ...list.map((c) => h('option', { value: c.id }, c.label)));
-    ui.device.value = list.some((c) => c.id === FL.prefs.device) ? FL.prefs.device : '';
+    if (list.length) {
+      ui.device.replaceChildren(h('option', { value: '' }, 'Основная камера'), ...list.map((c) => h('option', { value: c.id }, c.label)));
+      ui.device.value = list.some((c) => c.id === FL.prefs.device) ? FL.prefs.device : '';
+    }
   } catch {}
   try {
     const list = await FL.microphones();
@@ -278,7 +279,7 @@ function build() {
 
   const sliders = h('div', {}, SLIDERS.map(knob));
   const preset = (sens, strength) => { Object.assign(p, { autoSens: sens, auto: strength }); FL.savePrefs(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); };
-  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults, { range: p.range }); FL.savePrefs(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); } }, 'Сбросить');
+  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults, { range: p.range }); FL.savePrefs(); FL.voiceChanged(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); } }, 'Сбросить');
 
   return h('div.fl', {},
     h('div.page-head', {}, h('h1', {}, 'Трекинг лица'), h('span.muted', {}, 'Веб-камера на этом ПК · MediaPipe · видео никуда не отправляется')),
@@ -296,7 +297,7 @@ function build() {
               check('holdFps', 'Держать частоту: укорачивать выдержку камеры', () => { if (!FL.prefs.holdFps) FL.releaseExposure(); }),
               h('button.btn', { onclick: async () => {
                 if (!isTauri()) return ctx.toast('Открыть файл можно только в приложении', { error: true });
-                const path = await open({ multiple: false, filters: [{ name: 'VRM', extensions: ['vrm'] }] });
+                const path = await open({ multiple: false, filters: [{ name: 'VRM', extensions: ['vrm'] }] }).catch(() => null);
                 if (path) { preview.key = null; preview.local = path; localStorage.previewVrm = path; showPreview(); }
               } }, 'Проверить VRM с диска'),
               h('span.muted', { style: 'font-size:12px' }, 'Файл не загружается на сервер'),

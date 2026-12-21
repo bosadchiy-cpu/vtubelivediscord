@@ -34,7 +34,7 @@ const S = {
 let ws = null;
 
 // ---------- auth ----------
-function renderAuth(mode = 'login', error = '') {
+function renderAuth(mode = 'login', error = '', typed = {}) {
   const isReg = mode === 'register';
   const form = h('form', {
     onsubmit: async (e) => {
@@ -53,13 +53,13 @@ function renderAuth(mode = 'login', error = '') {
         if (isReg) toast(`Ваш тег: ${r.user.tag} — по нему вас найдут друзья`);
         boot();
       } catch (err) {
-        renderAuth(mode, err.message);
+        renderAuth(mode, err.message, { name: f.get('name'), tag: f.get('tag') });
       }
     },
   },
     isReg
-      ? h('div.field', {}, h('label', {}, 'Ник'), h('input.input', { name: 'name', required: true, minLength: 2, maxLength: 24, autocomplete: 'username', placeholder: 'Например, Mika' }))
-      : h('div.field', {}, h('label', {}, 'Тег'), h('input.input', { name: 'tag', required: true, autocomplete: 'username', placeholder: 'Ник#1234' })),
+      ? h('div.field', {}, h('label', {}, 'Ник'), h('input.input', { name: 'name', value: typed.name ?? '', required: true, minLength: 2, maxLength: 24, autocomplete: 'username', placeholder: 'Например, Mika' }))
+      : h('div.field', {}, h('label', {}, 'Тег'), h('input.input', { name: 'tag', value: typed.tag ?? '', required: true, autocomplete: 'username', placeholder: 'Ник#1234' })),
     h('div.field', {}, h('label', {}, 'Пароль'), h('input.input', { name: 'password', type: 'password', required: true, minLength: 8, autocomplete: isReg ? 'new-password' : 'current-password' })),
     h('div.err', { role: 'alert' }, error),
     h('button.btn.primary', { type: 'submit', style: 'width:100%;padding:11px' }, isReg ? 'Создать аккаунт' : 'Войти'),
@@ -73,7 +73,7 @@ function renderAuth(mode = 'login', error = '') {
       h('button', { type: 'button', class: !isReg ? 'on' : '', onclick: () => renderAuth('login') }, 'Вход'),
       h('button', { type: 'button', class: isReg ? 'on' : '', onclick: () => renderAuth('register') }, 'Регистрация')),
     form)));
-  form.querySelector('input').focus();
+  (typed.tag || typed.name ? form.querySelector('input[name=password]') : form.querySelector('input')).focus();
 }
 
 function logout() {
@@ -85,6 +85,11 @@ function logout() {
   session.token = '';
   session.user = null;
   localStorage.removeItem('offline');
+  closeOverlay();
+  if (isTauri()) WebviewWindow.getByLabel('obs').then((w) => w?.close()).catch(() => {});
+  Object.assign(S, { page: 'friends', friends: [], models: [], uploading: null, watching: null, settings: false, addTag: '' });
+  Object.assign(S.stream, { on: false, state: 'stopped', msg: '', viewers: 0 });
+  thumbs.clear();
   renderAuth();
 }
 addEventListener('logout', () => { if (session.token) { session.token = ''; toast('Сессия истекла, войдите снова', { error: true }); logout(); } });
@@ -119,12 +124,18 @@ function boot() {
 const go = (page) => { S.page = page; render(); };
 
 // ---------- watching ----------
-async function watch(f) {
+const watch = (f) => openOverlay(f).catch((e) => toast('Не удалось открыть окно: ' + (e?.message || e), { error: true }));
+async function openOverlay(f) {
   const existing = await WebviewWindow.getByLabel('overlay');
   S.watching = f;
   render();
   if (existing) return emitTo('overlay', 'overlay-watch', { id: f.id, name: f.tag });
-  const g = JSON.parse(localStorage.overlayGeom || 'null') ?? { w: 360, h: 480, x: screen.availWidth - 400, y: screen.availHeight - 520 };
+  let g = null;
+  try { g = JSON.parse(localStorage.overlayGeom || 'null'); } catch {}
+  g ??= { w: 360, h: 480, x: screen.availWidth - 400, y: screen.availHeight - 520 };
+  // A monitor that was unplugged: bring the window (it has no taskbar button) back onto this screen.
+  const left = screen.availLeft ?? 0, top = screen.availTop ?? 0;
+  g = { ...g, x: Math.min(Math.max(g.x, left - g.w + 80), left + screen.availWidth - 80), y: Math.min(Math.max(g.y, top), top + screen.availHeight - 80) };
   if (!localStorage.overlayGeom) localStorage.overlayLocked = '0'; // first time: let them place it
   const w = new WebviewWindow('overlay', {
     url: `overlay.html?id=${f.id}&name=${encodeURIComponent(f.tag)}`,
@@ -226,7 +237,7 @@ function pageLibrary() {
         thumb(m), badge(m),
         h('button.del', { title: 'Удалить', onclick: guard(async () => { if (confirm(`Удалить «${m.name}» с сервера?`)) { await api('DELETE', `/api/models/${m.hash}`); await loadModels(); } }) }, '✕'),
         h('div.info', {}, h('b', {}, m.name), h('span', {}, fmtSize(m.size))),
-        h('div', { style: 'padding:0 12px 12px' }, h('button.btn', { style: 'width:100%', onclick: () => { localStorage.streamModel = m.hash; go('stream'); } }, 'В эфир')),
+        h('div', { style: 'padding:0 12px 12px' }, h('button.btn', { style: 'width:100%', disabled: S.stream.on && m.hash !== selModel()?.hash, title: S.stream.on ? 'Во время эфира модель не меняется' : '', onclick: () => { localStorage.streamModel = m.hash; go('stream'); } }, 'В эфир')),
       ))),
   ];
 }
@@ -270,7 +281,7 @@ function setView(v) {
 }
 
 // One persistent preview: render() rebuilds the page, but this node (and its WebGL context) is reused.
-const preview = { hash: null, r: null, el: h('div.preview', { title: 'Тяните мышкой, колесо — масштаб' }) };
+const preview = { hash: null, r: null, rev: 0, el: h('div.preview', { title: 'Тяните мышкой, колесо — масштаб' }) };
 let drag = null;
 preview.el.addEventListener('pointerdown', (e) => {
   drag = { x: e.clientX, y: e.clientY, v: viewOf(selModel().hash) };
@@ -291,22 +302,23 @@ preview.el.addEventListener('wheel', (e) => {
 async function showPreview(m) {
   if (preview.hash === m.hash) return;
   preview.hash = m.hash;
+  const rev = ++preview.rev;
   preview.r?.dispose();
   preview.r = null;
   preview.el.replaceChildren(h('span.muted', {}, 'Загрузка…'));
   try {
     const bytes = await getModel(m.hash);
-    if (preview.hash !== m.hash) return;
+    if (rev !== preview.rev) return;
     const canvas = h('canvas');
     const r = await createRenderer(m.kind, canvas, bytes);
-    if (preview.hash !== m.hash) return r.dispose();
+    if (rev !== preview.rev) return r.dispose();
     preview.el.replaceChildren(canvas);
     r.resize(PW, PH);
     r.setView(viewOf(m.hash));
     r.render(0);
     preview.r = r;
   } catch {
-    if (preview.hash === m.hash) preview.el.replaceChildren(h('span.muted', {}, 'Не удалось показать модель'));
+    if (rev === preview.rev) preview.el.replaceChildren(h('span.muted', {}, 'Не удалось показать модель'));
   }
 }
 
@@ -328,7 +340,7 @@ function pageStream() {
   }
   const sel = selModel();
   const st = S.stream;
-  const port = h('input.input', { type: 'number', min: 1024, max: 65535, value: localStorage.vmcPort || 39539, style: 'width:110px', disabled: st.on, onchange: (e) => { localStorage.vmcPort = e.target.value; } });
+  const port = h('input.input', { type: 'number', min: 1024, max: 65535, value: localStorage.vmcPort || 39539, style: 'width:110px', disabled: st.on, 'aria-label': 'Порт VMC', oninput: (e) => { localStorage.vmcPort = e.target.value; } });
   const webcam = FL.state.mode !== 'off' && FL.prefs.toLink;
   const source = sel.kind === 'vrm' && webcam
     ? h('div.source', {}, h('div', { style: 'flex:1' }, h('b', {}, 'Источник: веб-камера на этом ПК'),
@@ -348,10 +360,12 @@ function pageStream() {
   const [dot, fixed] = STATUS[st.state] ?? ['', ''];
   return [
     h('h1', {}, 'Эфир'),
+    h('p.muted', {}, 'Здесь вы показываете друзьям свой аватар. Чтобы смотреть друга, эфир запускать не нужно: нажмите «Смотреть» рядом с ним в списке друзей.'),
     h('h2', {}, 'Модель'),
-    h('div.picks', {}, S.models.map((m) => h('div.card.pick', {
-      class: m.hash === sel.hash ? 'on' : '', role: 'radio', 'aria-checked': String(m.hash === sel.hash), tabIndex: 0,
+    h('div.picks', { role: 'radiogroup', 'aria-label': 'Модель для эфира' }, S.models.map((m) => h('div.card.pick', {
+      class: m.hash === sel.hash ? 'on' : '', role: 'radio', 'aria-checked': String(m.hash === sel.hash), 'aria-disabled': String(st.on), tabIndex: 0,
       onclick: () => { if (!st.on) { localStorage.streamModel = m.hash; render(); sendView(); } },
+      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } },
     }, thumb(m), badge(m), h('div.info', {}, h('b', {}, m.name))))),
     h('h2', {}, 'Что видит друг'),
     framingPanel(sel),
@@ -359,7 +373,7 @@ function pageStream() {
     h('div.panel', {}, source),
     h('div.golive', {},
       st.on
-        ? h('button.btn.big', { onclick: () => invoke('stop_stream') }, 'Остановить эфир')
+        ? h('button.btn.big', { onclick: guard(() => invoke('stop_stream')) }, 'Остановить эфир')
         : h('button.btn.primary.big', { onclick: guard(() => startStream(sel, +port.value)) }, 'Начать эфир'),
       h('div.status', { role: 'status' }, h('span.dot', { class: dot }), fixed || st.msg),
       st.on && h('div.viewers', {}, `Зрителей: ${st.viewers}`)),
@@ -368,20 +382,44 @@ function pageStream() {
 
 async function startStream(m, vmcPort) {
   if (!isTauri()) throw new Error('Эфир работает только в приложении');
-  if (m.kind === 'vrm' && !(vmcPort >= 1024 && vmcPort <= 65535)) throw new Error('Порт должен быть от 1024 до 65535');
-  Object.assign(S.stream, { on: true, state: 'connecting', msg: 'Подключение…', viewers: 0 });
+  const portOk = vmcPort >= 1024 && vmcPort <= 65535;
+  if (m.kind === 'vrm' && !portOk) throw new Error('Порт должен быть от 1024 до 65535');
+  Object.assign(S.stream, { on: true, state: 'connecting', msg: 'Подключение…', viewers: 0, starting: true, early: null, lastToast: '' });
   sendView();
-  S.stream.gen = await invoke('start_stream', { cfg: { server: session.server, token: session.token, model: m.hash, kind: m.kind, vmcPort } });
+  try {
+    S.stream.gen = await invoke('start_stream', { cfg: { server: session.server, token: session.token, model: m.hash, kind: m.kind, vmcPort: portOk ? vmcPort : 39539 } });
+  } catch (e) {
+    Object.assign(S.stream, { on: false, state: 'stopped', msg: '' });
+    render();
+    throw e;
+  } finally {
+    S.stream.starting = false;
+  }
+  // A status that arrived before the call returned its generation (e.g. a port error right away).
+  if (S.stream.early?.gen === S.stream.gen) streamStatus(S.stream.early);
+  render();
+}
+function streamStatus(p) {
+  Object.assign(S.stream, { state: p.state, msg: p.msg, on: p.state !== 'stopped' });
+  // The sender retries on its own: one toast per distinct problem, not one per retry.
+  if ((p.state === 'error' || p.state === 'conflict') && p.msg !== S.stream.lastToast) toast(p.msg, { error: true });
+  if (p.state === 'live') S.stream.lastToast = '';
+  else if (p.state === 'error' || p.state === 'conflict') S.stream.lastToast = p.msg;
   render();
 }
 if (isTauri()) {
   listen('stream-status', ({ payload: p }) => {
-    if (p.gen !== S.stream.gen) return;
-    Object.assign(S.stream, { state: p.state, msg: p.msg, on: p.state !== 'stopped' });
-    if (p.state === 'error' || p.state === 'conflict') toast(p.msg, { error: true });
-    render();
+    if (p.gen === S.stream.gen) streamStatus(p);
+    else if (S.stream.starting && p.gen > S.stream.gen) S.stream.early = p;
   });
-  listen('stream-viewers', ({ payload: p }) => { if (p.gen === S.stream.gen) { S.stream.viewers = p.n; render(); } });
+  listen('stream-viewers', ({ payload: p }) => {
+    if (p.gen !== S.stream.gen) return;
+    S.stream.viewers = p.n;
+    // Only the counter changes: a full re-render would cut off a slider drag on this page.
+    const el = app.querySelector('.viewers');
+    if (el) el.textContent = `Зрителей: ${p.n}`;
+    else render();
+  });
 }
 
 function settingsModal() {
@@ -393,9 +431,9 @@ function settingsModal() {
     h('div.seg', {}, [30, 60].map((n) => h('button', { class: fps === n ? 'on' : '', onclick: () => { localStorage.fps = n; render(); } }, `${n} FPS${n === 30 ? ' — экономно' : ' — плавно'}`))),
     h('p.muted', { style: 'font-size:12px' }, 'Применится при следующем открытии окна аватара.'),
     h('h2', {}, 'Сервер'),
-    h('div', {}, session.server),
+    h('div', { style: 'overflow-wrap:anywhere' }, session.server),
     h('p.muted', { style: 'font-size:12px' }, 'Закрытие главного окна сворачивает приложение в трей: эфир и окно друга продолжают работать.'),
-    h('div', { style: 'display:flex;gap:8px;margin-top:20px' }, h('button.btn.danger', { onclick: () => { S.settings = false; logout(); } }, 'Выйти из аккаунта'), h('button.btn.primary', { style: 'margin-left:auto', onclick: close }, 'Готово'))));
+    h('div', { style: 'display:flex;gap:8px;margin-top:20px' }, session.token ? h('button.btn.danger', { onclick: () => { S.settings = false; logout(); } }, 'Выйти из аккаунта') : h('button.btn', { onclick: () => { S.settings = false; logout(); } }, 'Войти или зарегистрироваться'), h('button.btn.primary', { style: 'margin-left:auto', onclick: close }, 'Готово'))));
 }
 
 const offline = () => !session.token && localStorage.offline === '1';
@@ -414,6 +452,8 @@ function render() {
       h('button.btn', { onclick: closeOverlay }, 'Закрыть')),
     { friends: pageFriends, library: pageLibrary, stream: pageStream, tracking: () => trackingPage({ selModel, toast }) }[S.page]());
   const scroll = app.querySelector('.main')?.scrollTop ?? 0;
+  const a = document.activeElement, key = a && app.contains(a) && a.matches('input:not([type=range]),textarea') && a.getAttribute('aria-label');
+  const caret = key && [a.selectionStart, a.selectionEnd];
   app.replaceChildren(h('div.shell', {},
     h('aside.side', {},
       h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Avatar Link'),
@@ -423,12 +463,15 @@ function render() {
       nav('tracking', 'Трекинг', FL.state.mode !== 'off' ? h('span.dot.ok') : null),
       h('div.me', {}, avatar(me.tag, 'online'),
         h('div.tag', { style: 'flex:1;min-width:0' }, tagEl(me.tag)),
-        h('button', { title: 'Скопировать тег', onclick: () => { navigator.clipboard.writeText(me.tag); toast('Тег скопирован'); } }, '⧉'),
-        h('button', { title: 'Настройки', onclick: () => { S.settings = true; render(); } }, '⚙'))),
+        session.user && h('button', { title: 'Скопировать тег', 'aria-label': 'Скопировать тег', onclick: () => navigator.clipboard.writeText(me.tag).then(() => toast('Тег скопирован'), () => toast('Не удалось скопировать', { error: true })) }, '⧉'),
+        h('button', { title: 'Настройки', 'aria-label': 'Настройки', onclick: () => { S.settings = true; render(); } }, '⚙'))),
     main,
     S.settings && settingsModal()));
   app.querySelector('.main').scrollTop = scroll;
+  const again = key && app.querySelector(`[aria-label="${key}"]`);
+  if (again) { again.focus(); try { again.setSelectionRange(...caret); } catch {} }
 }
+addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.settings) { S.settings = false; render(); } });
 
 // Tracking start/stop changes the nav dot and the Stream page source text.
 FL.subscribe((e) => { if (e.status) render(); });

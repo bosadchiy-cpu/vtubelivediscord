@@ -31,9 +31,11 @@ export async function createVrm(canvas, bytes) {
 
   const loader = new GLTFLoader();
   loader.register((p) => new VRMLoaderPlugin(p));
-  const gltf = await loader.parseAsync(bytes, '');
+  // A file that does not open must not keep its WebGL context: the browser allows only ~16.
+  const fail = (e) => { renderer.dispose(); renderer.forceContextLoss(); throw e; };
+  const gltf = await loader.parseAsync(bytes, '').catch(fail);
   const vrm = gltf.userData.vrm;
-  if (!vrm) throw new Error('Файл не содержит VRM-модель');
+  if (!vrm) fail(new Error('Файл не содержит VRM-модель'));
   // Anisotropic filtering keeps texture-drawn lines (mouth, lashes) crisp at an angle.
   const aniso = renderer.capabilities.getMaxAnisotropy();
   vrm.scene.traverse((o) => [o.material].flat().forEach((m) => m && Object.values(m).forEach((t) => { if (t?.isTexture) t.anisotropy = aniso; })));

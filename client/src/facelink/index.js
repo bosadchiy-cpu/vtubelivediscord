@@ -207,15 +207,8 @@ export const microphones = () => devices('audioinput', 'Микрофон');
 
 // ---------- mouth by voice: the microphone level, never the sound itself, goes to the tracker ----------
 // The worklet runs on the audio thread and posts one number (dBFS) per 20 ms straight to the worker.
-const LEVEL = `registerProcessor('level', class extends AudioWorkletProcessor {
-  constructor() { super(); this.sum = 0; this.n = 0; this.port.onmessage = (e) => { this.out = e.data; }; }
-  process([input]) {
-    const ch = input[0];
-    if (ch) { for (let i = 0; i < ch.length; i++) this.sum += ch[i] * ch[i]; this.n += ch.length; }
-    if (this.n >= sampleRate / 50) { this.out?.postMessage(10 * Math.log10(this.sum / this.n + 1e-12)); this.sum = 0; this.n = 0; }
-    return true;
-  }
-});`;
+// A file of its own (not a blob: URL), so the page's Content-Security-Policy can stay script-src 'self'.
+const LEVEL = '/level-worklet.js'; // public/: served as is, never inlined as a data: URL
 let voice = null, voiceRun = 0;
 function stopVoice() {
   voiceRun++;
@@ -235,8 +228,7 @@ async function startVoice() {
     if (id !== voiceRun || w !== worker) return stream.getTracks().forEach((t) => t.stop());
     const ctx = new AudioContext();
     voice = { stream, ctx };
-    const url = URL.createObjectURL(new Blob([LEVEL], { type: 'text/javascript' }));
-    await ctx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
+    await ctx.audioWorklet.addModule(LEVEL);
     if (id !== voiceRun) return;
     const node = new AudioWorkletNode(ctx, 'level', { numberOfOutputs: 0 });
     const ch = new MessageChannel();

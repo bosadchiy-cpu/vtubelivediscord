@@ -26,6 +26,7 @@ use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 type R<T> = Result<T, String>;
+type Emit = Box<dyn Fn(&str, Value) + Send>;
 
 const TICK: Duration = Duration::from_millis(33);
 const KEEPALIVE: Duration = Duration::from_secs(10);
@@ -69,7 +70,7 @@ pub fn stop_stream(state: State<Streams>) {
 
 /// Event sink + settings for one stream run (decoupled from Tauri so it can be tested headless).
 struct Ctx {
-    emit: Box<dyn Fn(&str, Value) + Send>,
+    emit: Emit,
     gen: u32,
     data_dir: PathBuf,
 }
@@ -83,21 +84,36 @@ fn e2s<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+/// Errors that a retry cannot fix (expired session, model not on the server, stream taken over):
+/// the run stops instead of reconnecting every few seconds.
+const FATAL: char = '\u{1}';
+fn fatal(msg: &str) -> String {
+    format!("{FATAL}{msg}")
+}
+
 fn run(cx: Ctx, cfg: StreamCfg, stop: Arc<AtomicBool>) {
     // wss:// needs a process-wide TLS backend; a second install is a harmless no-op.
     #[allow(deprecated)] // only flags missing post-quantum key exchange
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut fails = 0u32;
     while !stop.load(Relaxed) {
         cx.status("connecting", "Подключение…");
+        let started = Instant::now();
         // A bug in a session must show up as an error in the UI, never take the app down.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if cfg.kind == "vrm" { session_vmc(&cx, &cfg, &stop) } else { session_vts(&cx, &cfg, &stop) }
         }))
         .unwrap_or_else(|_| Err("Внутренняя ошибка эфира, попробуйте ещё раз".into()));
         if let Err(e) = r {
+            if let Some(msg) = e.strip_prefix(FATAL) {
+                cx.status("error", msg);
+                break;
+            }
             cx.status("error", &e);
-            // Retry after a pause; stop() interrupts the wait.
-            for _ in 0..30 {
+            // Retry after 3, 6, 12… up to 30 s; a session that ran a while starts the count again.
+            fails = if started.elapsed() > Duration::from_secs(60) { 1 } else { fails + 1 };
+            let pause = (3u64 << (fails - 1).min(4)).min(30) * 10;
+            for _ in 0..pause {
                 if stop.load(Relaxed) {
                     break;
                 }
@@ -119,14 +135,28 @@ fn set_timeout(ws: &mut Ws, d: Duration) {
 }
 
 fn connect_server(cfg: &StreamCfg) -> R<Ws> {
+    use std::net::ToSocketAddrs;
+    use tungstenite::client::IntoClientRequest;
     let url = format!("{}/ws", cfg.server.trim_end_matches('/').replacen("http", "ws", 1));
-    let (mut ws, _) = tungstenite::connect(&url).map_err(|e| format!("Сервер недоступен: {e}"))?;
+    let req = url.as_str().into_client_request().map_err(|e| format!("Неверный адрес сервера: {e}"))?;
+    let host = req.uri().host().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+    let down = |e: &dyn std::fmt::Display| format!("Сервер недоступен: {e}");
+    // Every step has a time limit, so a stalled network never freezes the stream thread (and «Стоп»).
+    let tcp = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| down(&e))?
+        .find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(8)).ok())
+        .ok_or_else(|| down(&"нет соединения"))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    let (mut ws, _) = tungstenite::client_tls(req, tcp).map_err(|e| down(&e))?;
     set_timeout(&mut ws, Duration::from_secs(5));
     ws.send(Message::text(json!({ "t": "auth", "token": cfg.token }).to_string())).map_err(e2s)?;
     loop {
         match ws.read().map_err(|_| "Сервер не ответил — войдите заново".to_string())? {
             Message::Text(t) if t.as_str().contains("\"ready\"") => break,
-            Message::Close(_) => return Err("Сессия истекла — войдите заново".into()),
+            Message::Close(_) => return Err(fatal("Сессия истекла — выйдите и войдите заново")),
             _ => {}
         }
     }
@@ -145,10 +175,11 @@ fn pump(cx: &Ctx, ws: &mut Ws) -> R<()> {
                     Some("viewers") => {
                         (cx.emit)("stream-viewers", json!({ "gen": cx.gen, "n": v["n"] }));
                     }
-                    Some("error") => return Err(v["msg"].as_str().unwrap_or("Ошибка сервера").into()),
+                    Some("error") => return Err(fatal(v["msg"].as_str().unwrap_or("Ошибка сервера"))),
                     _ => {}
                 }
             }
+            Ok(Message::Close(Some(f))) if u16::from(f.code) == 4002 => return Err(fatal("Эфир с этого аккаунта запущен в другом месте")),
             Ok(Message::Close(_)) => return Err("Сервер закрыл соединение".into()),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -198,8 +229,14 @@ struct Vmc {
     ver: u8,
 }
 
-fn slot(names: &mut Vec<String>, n: &str, dirty: &mut bool) -> usize {
-    names.iter().position(|x| x == n).unwrap_or_else(|| {
+/// Index of a bone or blend name, added on first sight. Capped so a stray local sender cannot grow the
+/// schema past what the server relays (64 KB per message).
+const MAX_SLOTS: usize = 256;
+fn slot(names: &mut Vec<String>, n: &str, dirty: &mut bool) -> Option<usize> {
+    if let Some(i) = names.iter().position(|x| x == n) {
+        return Some(i);
+    }
+    (names.len() < MAX_SLOTS && n.len() <= 64).then(|| {
         names.push(n.to_string());
         *dirty = true;
         names.len() - 1
@@ -217,7 +254,7 @@ impl Vmc {
         use OscType::{Float as F, String as S};
         match (m.addr.as_str(), m.args.as_slice()) {
             ("/VMC/Ext/Bone/Pos", [S(n), F(px), F(py), F(pz), F(qx), F(qy), F(qz), F(qw), ..]) => {
-                let i = slot(&mut self.bones, n, &mut self.dirty);
+                let Some(i) = slot(&mut self.bones, n, &mut self.dirty) else { return };
                 if self.rot.len() <= i {
                     self.rot.resize(i + 1, [0., 0., 0., 1.]);
                 }
@@ -228,7 +265,7 @@ impl Vmc {
                 }
             }
             ("/VMC/Ext/Blend/Val", [S(n), F(v), ..]) => {
-                let i = slot(&mut self.blends, n, &mut self.dirty);
+                let Some(i) = slot(&mut self.blends, n, &mut self.dirty) else { return };
                 if self.bval.len() <= i {
                     self.bval.resize(i + 1, 0.);
                 }

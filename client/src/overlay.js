@@ -158,27 +158,30 @@ if (win) {
 }
 
 // ---------- stream ----------
-let renderer = null, model = null, schema = null, lastFrame = 0;
+let renderer = null, model = null, schema = null, lastFrame = 0, loadRev = 0;
 
+// rev, not the hash: A -> B -> A quickly must not leave two canvases or an orphan renderer.
 async function load(hash, kind) {
   model = hash;
+  const rev = ++loadRev;
   renderer?.dispose();
   renderer = null;
   stage.replaceChildren(); // fresh canvas: WebGL contexts of different libraries can't share one
   show('Загрузка модели…');
   try {
     const bytes = await getModel(hash, (p) => show(`Загрузка модели… ${Math.round(p * 100)}%`));
-    if (model !== hash) return;
+    if (rev !== loadRev) return;
     const canvas = document.createElement('canvas');
-    stage.appendChild(canvas);
+    stage.replaceChildren(canvas);
     const r = await createRenderer(kind, canvas, bytes);
-    if (model !== hash) return r.dispose();
+    if (rev !== loadRev) return r.dispose();
     renderer = r;
     renderer.resize(innerWidth, innerHeight);
     renderer.setView(effView());
     if (schema) renderer.setSchema(schema);
     show('');
   } catch (e) {
+    if (rev !== loadRev) return;
     model = null;
     show('Не удалось открыть модель: ' + e.message);
   }

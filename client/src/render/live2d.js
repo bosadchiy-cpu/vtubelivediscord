@@ -35,7 +35,9 @@ function settingsFromZip(bytes, urls) {
 export async function createLive2d(canvas, bytes) {
   const app = new PIXI.Application({ view: canvas, backgroundAlpha: 0, antialias: true, autoStart: false, resolution: 1, powerPreference: 'low-power' });
   const urls = [];
-  const model = await Live2DModel.from(settingsFromZip(bytes, urls), { autoInteract: false, autoUpdate: false });
+  const model = await Promise.resolve()
+    .then(() => Live2DModel.from(settingsFromZip(bytes, urls), { autoInteract: false, autoUpdate: false }))
+    .catch((e) => { urls.forEach(URL.revokeObjectURL); app.destroy(false, { children: true, texture: true, baseTexture: true }); throw e; }); // frees the WebGL context
   app.stage.addChild(model);
 
   const im = model.internalModel;

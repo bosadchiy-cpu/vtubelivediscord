@@ -79,27 +79,31 @@ export async function thumbUrl(hash) {
 
 /** Auto-reconnecting control socket. */
 export function connect(onMessage) {
-  let ws, closed = false, delay = 500;
+  let ws, closed = false, delay = 500, timer = null;
   const open = () => {
+    if (closed) return; // closed (logout) while a reconnect was pending
+
     ws = new WebSocket(session.server.replace(/^http/, 'ws') + '/ws');
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => ws.send(JSON.stringify({ t: 'auth', token: session.token }));
     ws.onmessage = (e) => {
       if (typeof e.data !== 'string') return onMessage(e.data);
-      const m = JSON.parse(e.data);
+      let m;
+      try { m = JSON.parse(e.data); } catch { return; }
       if (m.t === 'ready') delay = 500;
       onMessage(m);
     };
     ws.onclose = (e) => {
+      if (closed) return;
       if (e.code === 4001) return window.dispatchEvent(new Event('logout'));
-      if (!closed) setTimeout(open, (delay = Math.min(delay * 2, 10000)));
+      timer = setTimeout(open, (delay = Math.min(delay * 2, 10000)));
       onMessage({ t: 'disconnected' });
     };
   };
   open();
   return {
     send: (m) => ws.readyState === 1 && ws.send(JSON.stringify(m)),
-    close: () => { closed = true; ws.close(); },
+    close: () => { closed = true; clearTimeout(timer); ws.close(); },
   };
 }
 

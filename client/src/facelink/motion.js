@@ -252,14 +252,14 @@ export class Motion {
     // show, a wide-open mouth still saturates. Dead zone = the threshold slider or the camera noise.
     const jawDead = Math.max(cfg.jaw / 100, 2 * (this.noise.JawOpen || 0)), jawGain = Math.max(cfg.mouth, 1) / 100;
     let jaw = 1 - (1 - scale(v.JawOpen, jawDead, jawDead + (0.35 - jawDead) / jawGain)) ** 2, talk = 0;
-    if (cfg.voice) {
+    // The microphone posts a level every 20 ms, silence included; none for 0.5 s means it is gone
+    // (denied, unplugged), and the camera takes the mouth back instead of leaving it shut.
+    if (cfg.voice && now - (this.vAt ?? -Infinity) < 500) {
       // Speech opening from the microphone: loud syllables open, the dips between them close. The window
       // sits under the speaking level; the threshold slider adds dB above the room noise. The camera
       // still opens the mouth when it is clearly wide open (surprise, yawn), which speech never reaches.
-      if (now - (this.vAt ?? -Infinity) < 250) {
-        const lo = Math.max(this.vFloor + 8 + cfg.jaw * 0.6, this.vPeak - 22 / jawGain);
-        talk = scale(this.vDb, lo, Math.max(lo + 3, this.vPeak - 3));
-      }
+      const lo = Math.max(this.vFloor + 8 + cfg.jaw * 0.6, this.vPeak - 22 / jawGain);
+      talk = scale(this.vDb, lo, Math.max(lo + 3, this.vPeak - 3));
       jaw = Math.max(talk, 1 - (1 - scale(v.JawOpen, 0.25, 0.55)) ** 2);
     }
     // A webcam estimates both irises noisily. Use one calibrated signed signal

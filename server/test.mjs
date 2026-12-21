@@ -71,6 +71,21 @@ await api(b.token, 'DELETE', `/api/friends/${a.user.id}`);
 await wb.next((m) => m.t === 'offline');
 assert.equal((await api(b.token, 'GET', `/api/models/${hash}`)).status, 404);
 
+// Hostile clients cannot take the server down: null or number JSON, an oversized frame.
+for (const bad of ['null', '7', 'x'.repeat(70 * 1024)]) {
+  const ws = new WebSocket(base.replace('http', 'ws') + '/ws');
+  ws.on('error', () => {});
+  await new Promise((r) => ws.on('open', r));
+  ws.send(bad);
+  await new Promise((r) => setTimeout(r, 150));
+  ws.terminate();
+}
+assert.equal((await fetch(base + '/health')).status, 200, 'server survives malformed WebSocket input');
+assert.equal((await api('', 'POST', '/api/login', { tag: 'Nobody#0001', password: 'password123' })).status, 401);
+assert.equal((await api(a.token, 'POST', '/api/friends', { tag: b.user.tag })).j.status, 'outgoing', 'unfriended: a new request');
+assert.equal((await api(b.token, 'POST', '/api/friends', { tag: a.user.tag })).j.status, 'friend');
+assert.equal((await api(a.token, 'POST', '/api/friends', { tag: b.user.tag })).j.status, 'friend', 'already friends stays friends');
+
 wa.close(); wb.close(); server.close();
 console.log('server ok');
 process.exit(0);
