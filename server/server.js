@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { WebSocketServer } from 'ws';
+import { trimLive2d, trimStoredLive2d } from './live2d.js';
 
 const PORT = +(process.env.PORT ?? 3000);
 const DATA = process.env.DATA_DIR || './data';
@@ -30,6 +31,10 @@ CREATE INDEX IF NOT EXISTS models_hash ON models(hash);
 `);
 const st = {};
 const q = (sql) => (st[sql] ??= db.prepare(sql));
+// Archives uploaded by clients before 1.3.0 may hold the rest of the user's folder: keep only the model.
+// Counts only (no names) go to /health, so a redeploy can be checked from outside.
+const live2d = trimStoredLive2d(db, path.join(DATA, 'models'));
+if (live2d.trimmed || live2d.failed) console.log(`live2d: trimmed ${live2d.trimmed} archive(s), ${live2d.failed} failed`);
 
 const scrypt = promisify(crypto.scrypt);
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -163,7 +168,7 @@ async function route(req, res, url, ip) {
   const p = url.pathname;
   const m = req.method;
   if (m === 'OPTIONS') return send(res, 204);
-  if (p === '/health') return send(res, 200, { ok: true });
+  if (p === '/health') return send(res, 200, { ok: true, live2d });
 
   if (m === 'POST' && (p === '/api/register' || p === '/api/login')) {
     if (limited(ip)) fail(429, 'Слишком много попыток, подождите');
@@ -246,6 +251,12 @@ async function route(req, res, url, ip) {
     if (usedBytes(me.id) + (+req.headers['content-length'] || 0) > MAX_BYTES_PER_USER) fail(400, full);
     const f = await receiveFile(req, MAX_MODEL);
     if (f.head.toString('latin1') !== MAGIC[kind]) { fs.rmSync(f.tmp, { force: true }); fail(400, 'Файл не похож на модель этого формата'); }
+    if (kind === 'live2d') {
+      // Older clients zip the whole folder: store only the model's own files.
+      let out = null;
+      try { out = trimLive2d(fs.readFileSync(f.tmp)); } catch {}
+      if (out) { fs.writeFileSync(f.tmp, out); Object.assign(f, { size: out.length, hash: crypto.createHash('sha256').update(out).digest('hex') }); }
+    }
     // Checked again after the upload: parallel uploads all passed the first check.
     const again = q('SELECT COUNT(*) AS n FROM models WHERE owner = ? AND hash != ?').get(me.id, f.hash).n;
     if (again >= MAX_MODELS_PER_USER || usedBytes(me.id, f.hash) + f.size > MAX_BYTES_PER_USER) {

@@ -86,6 +86,45 @@ assert.equal((await api(a.token, 'POST', '/api/friends', { tag: b.user.tag })).j
 assert.equal((await api(b.token, 'POST', '/api/friends', { tag: a.user.tag })).j.status, 'friend');
 assert.equal((await api(a.token, 'POST', '/api/friends', { tag: b.user.tag })).j.status, 'friend', 'already friends stays friends');
 
+// Live2D archives from old clients (whole folder, private photos) keep only the model's files.
+const zlib = await import('node:zlib');
+const { entries, trimStoredLive2d } = await import('./live2d.js');
+const zip = (files) => {
+  const loc = [], cen = []; let off = 0;
+  for (const [name, text, deflate] of files) {
+    const raw = Buffer.from(text), data = deflate ? zlib.deflateRawSync(raw) : raw, n = Buffer.from(name);
+    const h = Buffer.alloc(30); h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(deflate ? 8 : 0, 8);
+    h.writeUInt32LE(zlib.crc32(raw), 14); h.writeUInt32LE(data.length, 18); h.writeUInt32LE(raw.length, 22); h.writeUInt16LE(n.length, 26);
+    const c = Buffer.alloc(46); c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(deflate ? 8 : 0, 10);
+    c.writeUInt32LE(zlib.crc32(raw), 16); c.writeUInt32LE(data.length, 20); c.writeUInt32LE(raw.length, 24); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(off, 42);
+    loc.push(h, n, data); cen.push(c, n); off += 30 + n.length + data.length;
+  }
+  const cd = Buffer.concat(cen), e = Buffer.alloc(22); e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(files.length, 8); e.writeUInt16LE(files.length, 10); e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(off, 16);
+  return Buffer.concat([...loc, cd, e]);
+};
+const model3 = JSON.stringify({ Version: 3, FileReferences: { Moc: 'm.moc3', Textures: ['tex/0.png'], Motions: { Idle: [{ File: 'mo/i.motion3.json' }] } } });
+const folder = zip([['m.model3.json', model3, true], ['m.moc3', 'MOC3data', false], ['tex/0.png', 'PNGtexture', false], ['mo/i.motion3.json', '{}', true],
+  ['private/photo.jpg', 'my private photo', false], ['other/x.model3.json', '{}', true], ['notes.json', '{""secret"":1}', true]]);
+const want = ['m.model3.json', 'm.moc3', 'tex/0.png', 'mo/i.motion3.json'];
+const l2 = await api(a.token, 'PUT', '/api/models?kind=live2d&name=L2D', null, folder);
+assert.equal(l2.status, 200);
+const got = Buffer.from((await api(a.token, 'GET', `/api/models/${l2.j.hash}`)).j);
+assert.deepEqual(entries(got).map((x) => x.name), want, 'upload keeps only the model files');
+assert.ok(got.includes(Buffer.from('PNGtexture')) && !got.includes(Buffer.from('my private photo')));
+assert.equal(l2.j.size, got.length);
+// Archives already stored before this version are trimmed in place, once.
+const { DatabaseSync } = await import('node:sqlite');
+const db2 = new DatabaseSync(path.join(process.env.DATA_DIR, 'db.sqlite'));
+const old = 'f'.repeat(64);
+fs.writeFileSync(path.join(process.env.DATA_DIR, 'models', old), folder);
+db2.prepare("INSERT INTO models VALUES(?, ?, 'live2d', 'Old', ?, ?)").run(a.user.id, old, folder.length, Date.now());
+assert.deepEqual(trimStoredLive2d(db2, path.join(process.env.DATA_DIR, 'models')), { trimmed: 1, failed: 0 });
+assert.deepEqual(trimStoredLive2d(db2, path.join(process.env.DATA_DIR, 'models')), { trimmed: 0, failed: 0 }, 'idempotent');
+const stored = fs.readFileSync(path.join(process.env.DATA_DIR, 'models', old));
+assert.deepEqual(entries(stored).map((x) => x.name), want);
+assert.equal(db2.prepare('SELECT size FROM models WHERE hash = ?').get(old).size, stored.length);
+db2.close();
+
 wa.close(); wb.close(); server.close();
 console.log('server ok');
 process.exit(0);

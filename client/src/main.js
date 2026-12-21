@@ -475,4 +475,7 @@ addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.settings) { S.s
 
 // Tracking start/stop changes the nav dot and the Stream page source text.
 FL.subscribe((e) => { if (e.status) render(); });
+// Once: models cached before 1.3.1 may be Live2D archives with the streamer's whole folder (since
+// trimmed on the server). Drop them; the trimmed ones download again on the next watch.
+if (!localStorage.modelCache131) caches.delete('models').then(() => { localStorage.modelCache131 = '1'; }, () => {});
 session.token && session.user ? boot() : offline() ? render() : renderAuth();
