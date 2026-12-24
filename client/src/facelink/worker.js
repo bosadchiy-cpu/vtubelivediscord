@@ -4,7 +4,7 @@
 // scripts/facelink-assets.mjs because MediaPipe loads its WASM loader with importScripts().
 import { FaceLandmarker, FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { Hands, restPose, HAND_BONES, syntheticHand } from './hands.js';
-import { Motion, settings, poses } from './motion.js';
+import { Motion, settings, buttons } from './motion.js';
 
 let tracker = null,
   files = null,
@@ -209,7 +209,7 @@ self.onmessage = async ({ data: m }) => {
         });
         try { tracker = await make('GPU'); delegate = 'GPU'; } catch { tracker = await make('CPU'); delegate = 'CPU'; }
       }
-      postMessage({ ready: true, poses, delegate });
+      postMessage({ ready: true, poses: buttons, delegate });
       return;
     }
     if (m.t === 'image') return tracker ? detect(m.image) : m.image.close();
@@ -222,7 +222,7 @@ self.onmessage = async ({ data: m }) => {
     if (phase !== 'camera') return;
     if (m.t === 'calibrate') motion.calibrate();
     if (m.t === 'learn') motion.learn(performance.now());
-    if (m.t === 'pose') motion.pose = poses.includes(m.name) ? m.name : '';
+    if (m.t === 'pose') motion.pose = buttons.includes(m.name) ? m.name : '';
   } catch (e) {
     postMessage({ error: String(e) });
   }

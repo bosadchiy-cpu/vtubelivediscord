@@ -266,12 +266,12 @@ test('frown alone is irritation, with a sneer anger, with a smile gloating (v3)'
   assert.ok(last({ ...frown, MouthSmileLeft: 0.4, MouthSmileRight: 0.4 }, { mapV3: true }).blends.GloatingLive > 0.2);
 });
 
-test('profiles keep a stable schema: 70 channels standard, 99 for v3, also in the neutral frame', () => {
+test('profiles keep a stable schema: 70 channels standard, 100 for v3, also in the neutral frame', () => {
   const std = last({}), ext = last({ EyeWideLeft: 0.14, EyeWideRight: 0.14 }, { mapV3: true });
   assert.equal(Object.keys(std.blends).length, 70);
   assert.ok(!v3extra.some((k) => k in std.blends));
   const names = Object.keys(ext.blends);
-  assert.equal(names.length, 99);
+  assert.equal(names.length, 100);
   assert.deepEqual(new Set(names), new Set([...channels, ...poses, ...v3extra]));
   const z = new Motion(); z.options = settings({ mapV3: true });
   assert.deepEqual(Object.keys(z.tick(0).blends), names, 'same order when tracking is lost');
@@ -288,6 +288,25 @@ test('v3: split brows, no generic inner brow, manual buttons go to the full Manu
   assert.ok(m.JoyManual > 0.99 && m.JoyFull < 0.01);
   const s = last({}, {}, 'JoyFull').blends;
   assert.ok(s.JoyFull > 0.99 && !('JoyManual' in s));
+});
+
+test('a yawn: long, wide mouth with closing eyes; speech, laughter, surprise and a blink are not', () => {
+  const shut = { EyeBlinkLeft: 0.5, EyeBlinkRight: 0.5 }, v3 = { mapV3: true }, yawn = { JawOpen: 0.7, ...shut };
+  const b = last(yawn, v3).blends;
+  assert.ok(b.YawnLive > 0.95 && b.JawOpen > 0.95 && b.EyeBlinkLeft > 0.95 && b.SurprisedFull < 0.05);
+  const big = { MouthSmileLeft: 0.5, MouthSmileRight: 0.5, CheekSquintLeft: 0.1, CheekSquintRight: 0.1, EyeSquintLeft: 0.25, EyeSquintRight: 0.25 };
+  const wow = { BrowInnerUp: 0.4, EyeWideLeft: 0.15, EyeWideRight: 0.15, JawOpen: 0.7 };
+  for (const [name, face] of Object.entries({ laugh: { ...big, ...yawn }, surprise: wow, singing: { JawOpen: 0.7 }, asleep: shut }))
+    assert.ok(last(face, v3).blends.YawnLive < 0.01, name);
+  assert.equal(last(yawn, { ...v3, auto: 0 }).blends.YawnLive, 0, 'auto emotions off');
+  // Syllables of 0.3 s with the eyes half shut, and a blink in the middle of a wide "a".
+  const seen = (face) => Math.max(...webcam(face, v3, { frames: true }).map((x) => x.YawnLive));
+  assert.ok(seen((t) => ({ ...shut, JawOpen: t % 500 < 300 ? 0.6 : 0.05 })) < 0.01, 'loud speech');
+  assert.ok(seen((t) => ({ JawOpen: 0.6, ...(t % 900 < 250 ? shut : {}) })) < 0.01, 'blinks');
+  // It ends when the mouth closes, and the button works on any model.
+  assert.ok(webcam((t) => (t < 2700 ? yawn : {}), v3).YawnLive < 0.1, 'mouth closed');
+  const m = last({}, {}, 'Yawn').blends;
+  assert.ok(m.JawOpen > 0.95 && m.EyeBlinkRight > 0.95 && !('YawnLive' in m));
 });
 
 test('speech: small jaw movements and lip rounding reach the mouth quickly', () => {

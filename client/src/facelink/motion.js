@@ -6,6 +6,9 @@ export const poses =
   'SoftSmile Smirk Curious Skeptical Pout Shy Sleepy Peaceful Panic Laugh WinkLeft WinkRight Extra JoyFull AngryFull SurprisedFull FunFull SorrowFull'.split(
     ' ',
   );
+// Buttons = the pose channels plus the yawn, which has no pose channel of its own: it is an open jaw and
+// closed eyes on any model, with YawnLive adding the long mouth, chin and brows on models that have it.
+export const buttons = [...poses, 'Yawn'];
 const axes = ['pitch', 'yaw', 'roll'];
 const keys = [...axes, ...channels],
   clamp = (x, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, x));
@@ -23,10 +26,10 @@ export const PEAK = {
 const SPEECH = /^Mouth(Funnel|Pucker|UpperUp|LowerDown|Close|Press|Roll)/;
 const basePeak = (k) => PEAK[k] ?? PEAK[k.replace(/(Left|Right|Upper|Lower)$/, '')];
 export const ranged = channels.filter((k) => basePeak(k));
-// Extra groups of Avatar_Link_v3.vrm, sent only with the v3 profile (70 + 29 = 99 channels).
+// Extra groups of Avatar_Link_v3.vrm, sent only with the v3 profile (70 + 30 = 100 channels).
 // *Live = upper face only (no mouth or teeth), *Manual = the full 2.1 expression for the buttons.
 export const v3extra =
-  'LidWideLeft LidWideRight IrisSmallLeft IrisSmallRight BrowInnerUpLeft BrowInnerUpRight BrowRaiseLeft BrowRaiseRight EarUpLeft EarUpRight EarBackLeft EarBackRight SmirkLiveLeft SmirkLiveRight SkepticalLiveLeft SkepticalLiveRight SoftSmileLive LaughLive CuriousLive IrritatedLive GloatingLive SuspiciousLive DisapprovalLive PoutLive JoyManual FunManual AngryManual SorrowManual SurprisedManual'.split(' ');
+  'LidWideLeft LidWideRight IrisSmallLeft IrisSmallRight BrowInnerUpLeft BrowInnerUpRight BrowRaiseLeft BrowRaiseRight EarUpLeft EarUpRight EarBackLeft EarBackRight SmirkLiveLeft SmirkLiveRight SkepticalLiveLeft SkepticalLiveRight SoftSmileLive LaughLive CuriousLive IrritatedLive GloatingLive SuspiciousLive DisapprovalLive PoutLive JoyManual FunManual AngryManual SorrowManual SurprisedManual YawnLive'.split(' ');
 const MANUAL3 = { JoyFull: 'JoyManual', FunFull: 'FunManual', AngryFull: 'AngryManual', SorrowFull: 'SorrowManual', SurprisedFull: 'SurprisedManual' };
 // Which output group each recognised emotion drives. Older models get the 2.1 poses (they include the
 // mouth, so laughter stays on Joy and the live mouth carries the open jaw); v3 gets upper-face layers.
@@ -38,7 +41,7 @@ const MAP_V3 = { soft: 'SoftSmileLive', joy: 'JoyFull', laugh: 'LaughLive', smir
   gloating: 'GloatingLive', sorrow: 'SorrowFull', suspicious: 'SuspiciousLive', disapproval: 'DisapprovalLive', pout: 'PoutLive' };
 const autoTargets = (map) => [...new Set(Object.values(map))];
 export const defaults = {
-  mapV3: false, // Avatar_Link_v3.vrm at the receiver: extended layers, 99 channels
+  mapV3: false, // Avatar_Link_v3.vrm at the receiver: extended layers, 100 channels
   smooth: 65,
   brows: 100,
   expr: 100,
@@ -181,6 +184,7 @@ export class Motion {
     const avg = (a, b) => (n[a] + n[b]) / 2, jawN = scale(v.JawOpen, 0.05, 0.5);
     const blinkMax = Math.max(scale(v.EyeBlinkLeft, 0.12, 0.6), scale(v.EyeBlinkRight, 0.12, 0.6));
     const emo = {};
+    let yawnScore = 0;
     if (ok && cfg.auto && !this.pose) {
       const sens = cfg.autoSens / 100, on = (x, a, b) => scale(x * sens, a, b);
       const smile = avg('MouthSmileLeft', 'MouthSmileRight'), cheek = avg('CheekSquintLeft', 'CheekSquintRight'),
@@ -189,6 +193,7 @@ export class Motion {
         sneer = avg('NoseSneerLeft', 'NoseSneerRight'), frown = avg('MouthFrownLeft', 'MouthFrownRight'),
         press = Math.max(avg('MouthPressLeft', 'MouthPressRight'), avg('MouthRollUpper', 'MouthRollLower')),
         smileGap = n.MouthSmileLeft - n.MouthSmileRight, browGap = n.BrowOuterUpLeft - n.BrowOuterUpRight;
+      yawnScore = on(v.JawOpen, 0.3, 0.55) * (1 - smile) * (1 - wide) * scale(Math.max(blinkMax, squint), 0.15, 0.45);
       // Smile ladder: one intensity shared by light smile, joy and laughter (no stacking).
       const sym = 1 - scale(Math.abs(smileGap), 0.15, 0.45);
       const joyLevel = on(smile * 0.6 + cheek * 0.25 + squint * 0.15, 0.3, 0.65), laughShare = scale(jawN, 0.3, 0.65);
@@ -217,7 +222,15 @@ export class Motion {
     }
     // Sharpen: the clearest emotion leads, weaker candidates fade fast (score ratio ^3), so the face
     // shows one readable expression instead of a mix of half-recognised ones.
-    const scores = { ...emo }, best = Math.max(0, ...Object.values(emo));
+    const scores = { ...emo, yawn: yawnScore };
+    // Yawn: a wide jaw with closing eyes that lasts. The time gathers over 0.6 s and drains twice as fast,
+    // so a loud syllable or a blink never starts it; it then holds until the mouth closes or smiles.
+    this.yawnT = clamp((this.yawnT || 0) + (yawnScore > 0.5 ? dt : -2 * dt), 0, 0.6);
+    if (this.yawnT >= 0.6) this.yawning = true;
+    if (!ok || !cfg.auto || this.pose || v.JawOpen < 0.25 || avg('MouthSmileLeft', 'MouthSmileRight') > 0.6) this.yawning = false;
+    const yawn = filter('yawn', ok && (this.yawning || this.pose === 'Yawn') ? 1 : 0, 0.25);
+    if (this.yawning) for (const e in emo) emo[e] = 0;
+    const best = Math.max(0, ...Object.values(emo));
     if (best > 0) for (const e in emo) emo[e] *= (emo[e] / best) ** 3;
     const targets = autoTargets(MAP), want = {};
     for (const [e, x] of Object.entries(emo)) want[MAP[e]] = Math.max(want[MAP[e]] || 0, x);
@@ -237,7 +250,7 @@ export class Motion {
     const fit = softSum > cap && softSum > 0 ? cap / softSum : 1;
     for (const k of targets) soft[k] *= fit;
     softSum *= fit;
-    let manualSum = 0;
+    let manualSum = yawn;
     for (const k of poses) {
       const manual = filter(k, this.pose === k && ok ? 1 : 0, 0.14 + 0.05 * gain);
       manualSum += manual;
@@ -326,6 +339,7 @@ export class Motion {
       const live = /^(Brow|EyeBlink|JawOpen|MouthClose|Mouth(UpperUp|LowerDown|Funnel))/.test(k);
       result[k] = (live ? free : freeExpr) * filter(k, u, ok ? tau : 0.12);
     }
+    for (const k of ['JawOpen', 'EyeBlinkLeft', 'EyeBlinkRight']) result[k] = clamp(result[k] + yawn);
     if (v3) {
       // v3 has its own lids, iris, split inner brows and a combined raise. One author per group:
       // the generic EyeWide and BrowInnerUp go to 0, the part of a raise shared by the inner and outer
@@ -339,6 +353,7 @@ export class Motion {
         });
       }
       result.BrowInnerUp = 0;
+      result.YawnLive = yawn;
       const ear = (names) => clamp((1.2 * Math.max(...names.map((k) => soft[k] || 0))) / 0.8);
       const up = ear(['JoyFull', 'LaughLive', 'SurprisedFull', 'CuriousLive']), back = ear(['AngryFull', 'IrritatedLive']);
       for (const k of autoTargets(MAP_V3)) if (!(k in result)) result[k] = soft[k] || 0;
@@ -376,8 +391,8 @@ export class Motion {
       calibrating: !!this.frames,
       learning,
       learned,
-      auto: Object.keys(soft).reduce((a, b) => ((soft[b] || 0) > (soft[a] || 0) ? b : a), ''),
-      autoWeight: Math.max(0, ...Object.values(soft)),
+      auto: this.yawning ? 'Yawn' : Object.keys(soft).reduce((a, b) => ((soft[b] || 0) > (soft[a] || 0) ? b : a), ''),
+      autoWeight: this.yawning ? yawn : Math.max(0, ...Object.values(soft)),
       scores,
       voice: talk,
       wait: this.bad,

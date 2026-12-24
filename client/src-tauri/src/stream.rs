@@ -92,9 +92,6 @@ fn fatal(msg: &str) -> String {
 }
 
 fn run(cx: Ctx, cfg: StreamCfg, stop: Arc<AtomicBool>) {
-    // wss:// needs a process-wide TLS backend; a second install is a harmless no-op.
-    #[allow(deprecated)] // only flags missing post-quantum key exchange
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut fails = 0u32;
     while !stop.load(Relaxed) {
         cx.status("connecting", "Подключение…");

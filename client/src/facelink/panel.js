@@ -7,7 +7,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { h } from '../dom.js';
 import { getModel, session } from '../api.js';
 import { createRenderer, clampView, viewControls } from '../render/index.js';
-import { defaults, poses, v3extra } from './motion.js';
+import { buttons, defaults, poses, v3extra } from './motion.js';
 import * as FL from './index.js';
 
 const SLIDERS = [
@@ -22,14 +22,14 @@ const SLIDERS = [
   ['eyes', 'Движение глаз', 100, ''],
 ];
 const FLAGS = [['hands', 'Трекинг рук и пальцев (веб-камера)'], ['invertX', 'Поворот ↔ наоборот'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
-const TITLES = { SoftSmileLive: 'Лёгкая улыбка', LaughLive: 'Смех', CuriousLive: 'Интерес', IrritatedLive: 'Раздражение', GloatingLive: 'Злорадство', SuspiciousLive: 'Подозрение', DisapprovalLive: 'Неодобрение', PoutLive: 'Обида', SmirkLiveLeft: 'Ухмылка', SmirkLiveRight: 'Ухмылка', SkepticalLiveLeft: 'Недоверие', SkepticalLiveRight: 'Недоверие', SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть' };
+const TITLES = { SoftSmileLive: 'Лёгкая улыбка', LaughLive: 'Смех', CuriousLive: 'Интерес', IrritatedLive: 'Раздражение', GloatingLive: 'Злорадство', SuspiciousLive: 'Подозрение', DisapprovalLive: 'Неодобрение', PoutLive: 'Обида', SmirkLiveLeft: 'Ухмылка', SmirkLiveRight: 'Ухмылка', SkepticalLiveLeft: 'Недоверие', SkepticalLiveRight: 'Недоверие', SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть', Yawn: 'Зевок' };
 const EMOTIONS = [
   ['soft', 'Лёгкая улыбка', 'слабая улыбка'], ['joy', 'Радость', 'улыбка + щёки + прищур'], ['laugh', 'Смех', 'радость + открытый рот'],
   ['smirkL', 'Ухмылка ←', 'левый уголок выше'], ['smirkR', 'Ухмылка →', 'правый уголок выше'], ['doubtL', 'Недоверие ←', 'левая бровь выше'],
   ['doubtR', 'Недоверие →', 'правая бровь выше'], ['curious', 'Интерес', 'брови вверх + лёгкая улыбка'], ['surprised', 'Удивление', 'брови вверх + глаза шире + рот открыт'],
   ['irritated', 'Раздражение', 'брови вниз'], ['angry', 'Злость', 'брови вниз + нос'], ['gloating', 'Злорадство', 'брови вниз + улыбка без щёк'],
   ['sorrow', 'Грусть', 'брови домиком + уголки вниз'], ['suspicious', 'Подозрение', 'прищур + поворот головы'], ['disapproval', 'Неодобрение', 'сжатые губы'],
-  ['pout', 'Обида', 'губы трубочкой'],
+  ['pout', 'Обида', 'губы трубочкой'], ['yawn', 'Зевок', 'рот широко открыт + глаза прикрыты, дольше полсекунды'],
 ];
 const METERS = { mouth: 'Рот', voice: 'Голос → рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция', hands: 'Руки в кадре' };
 const PW = 360, PH = 480;
@@ -79,7 +79,7 @@ async function showPreview() {
     const source = preview.local ? 'С диска · ' + preview.local.split(/[\\/]/).pop() : 'Модель эфира';
     ui.profile.textContent = source + ' · ARKit ' + c.arkit + '/52 · Взгляд — ' + c.gaze +
       ' · Эмоции ' + c.poses + '/' + poses.length + (c.v3 ? ' · Слои v3 ' + c.v3 + '/' + v3extra.length : '') + (preview.local ? ' · Только превью' : '') +
-      (c.v3 === v3extra.length && !FL.prefs.mapV3 ? ' · Это модель v3: включите «расширенную мимику» ниже' : '');
+      (c.v3 && !FL.prefs.mapV3 ? ' · Это модель v3 или новее: включите «расширенную мимику» ниже' : '');
   } catch (e) {
     if (rev === preview.rev) ui.preview.replaceChildren(h('span.muted', {}, 'Не удалось открыть модель: ' + e.message));
   }
@@ -268,7 +268,7 @@ function build() {
   ui.msg = h('p.muted', { role: 'status' }, '');
   ui.help = h('p.muted', { style: 'font-size:12px' }, '');
   ui.linkLabel = h('span', {}, '');
-  ui.poses = h('div.presets', {}, ['', ...poses].map((name) => h('button.btn', { 'data-name': name, onclick: () => FL.setPose(name) }, name ? TITLES[name] || name : 'По лицу')));
+  ui.poses = h('div.presets', {}, ['', ...buttons].map((name) => h('button.btn', { 'data-name': name, onclick: () => FL.setPose(name) }, name ? TITLES[name] || name : 'По лицу')));
   ui.poses.children[0].dataset.name = '';
 
   const meters = h('div.fl-meters', {}, Object.entries(METERS).map(([k, label]) => {
@@ -318,8 +318,8 @@ function build() {
           check('toVsf', `VSeeFace · 127.0.0.1:${FL.VSF_PORT}`),
           ui.help),
         h('h2', {}, 'Профиль модели'),
-        h('div.panel', {}, ui.v3 = check('mapV3', 'Модель Avatar Link v3 · расширенная мимика (99 каналов)', () => { preview.key = undefined; showPreview(); }),
-          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Включайте, только если Avatar_Link_v3.vrm стоит и в превью, и у получателя (VSeeFace, эфир). Меняется при выключенной камере.')),
+        h('div.panel', {}, ui.v3 = check('mapV3', 'Модель Avatar Link v3 и новее · расширенная мимика (100 каналов)', () => { preview.key = undefined; showPreview(); }),
+          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Включайте, только если Avatar Link v3, v4 или v5 стоит и в превью, и у получателя (VSeeFace, эфир). Меняется при выключенной камере.')),
         h('h2', {}, 'Рот при речи'),
         h('div.panel', {}, check('voice', 'Открывать рот по голосу (микрофон), а не по камере', () => FL.voiceChanged()),
           h('label.field', {}, h('span.muted', {}, 'Микрофон'), ui.mic),

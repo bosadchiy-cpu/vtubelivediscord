@@ -1,0 +1,6 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "updater",
+  "windows": ["main"],
+  "permissions": ["updater:default"]
+}

@@ -142,10 +142,14 @@ fn show_main(app: &AppHandle) {
 }
 
 fn main() {
+    // The stream's wss:// and the updater's https:// share one process-wide TLS backend.
+    #[allow(deprecated)] // only flags missing post-quantum key exchange
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
         // A second launch (shortcut clicked while the app sits in the tray) just shows the running one.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(stream::Streams::default())
         .invoke_handler(tauri::generate_handler![read_model, set_on_top, facelink::vmc_send, stream::start_stream, stream::stop_stream])
         .setup(|app| {

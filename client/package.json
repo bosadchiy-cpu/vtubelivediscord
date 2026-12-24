@@ -1,13 +1,14 @@
 {
   "name": "avatar-link",
   "private": true,
-  "version": "1.3.1",
+  "version": "1.5.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/facelink-assets.mjs && vite",
     "build": "node scripts/facelink-assets.mjs && vite build",
     "tauri": "tauri",
     "postinstall": "node scripts/fetch-cubism-core.mjs",
+    "release": "node scripts/release.mjs",
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
@@ -15,6 +16,7 @@
     "@pixiv/three-vrm": "^3.6.1",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "fflate": "^0.8.4",
     "pixi-live2d-display": "^0.4.0",
     "pixi.js": "^6.5.10",

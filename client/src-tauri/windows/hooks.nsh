@@ -12,13 +12,7 @@ Function AvatarLinkDetectUpdate
   ClearErrors
   ${GetOptions} $1 "/UPDATE" $2
   IfErrors 0 done ; already running as the update
-  Exec '"$EXEPATH" /P /UPDATE'
+  Exec '"$EXEPATH" /P /UPDATE /R' ; /R = start the app when done
   Quit
   done:
 FunctionEnd
-
-!macro NSIS_HOOK_POSTINSTALL
-  ${If} $UpdateMode = 1
-    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
-  ${EndIf}
-!macroend

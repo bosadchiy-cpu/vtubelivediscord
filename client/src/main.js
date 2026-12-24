@@ -1,6 +1,8 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen, emitTo } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
+import { check } from '@tauri-apps/plugin-updater';
+import { getVersion } from '@tauri-apps/api/app';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { api, upload, connect, session, thumbUrl, fmtSize, getModel } from './api.js';
 import { makeThumb, createRenderer, DEFAULT_VIEW, clampView } from './render/index.js';
@@ -30,6 +32,8 @@ const S = {
   watching: null,
   stream: { gen: 0, on: false, state: 'stopped', msg: '', viewers: 0 },
   settings: false,
+  version: '',
+  update: null, // downloaded and verified, waits for a click
 };
 let ws = null;
 
@@ -422,6 +426,36 @@ if (isTauri()) {
   });
 }
 
+// ---------- updates ----------
+// Checked at start and every 4 hours. The download is quiet; installing closes the app for a few
+// seconds, so it waits for a click. The updater refuses a file not signed with our key.
+let checking = null;
+const findUpdate = () => (checking ??= (async () => {
+  const u = S.update ? null : await check({ timeout: 30_000 });
+  if (u) { await u.download(); S.update = u; render(); }
+  return !!S.update;
+})().finally(() => { checking = null; }));
+const checkNow = async (e) => {
+  const b = e.currentTarget;
+  b.disabled = true;
+  try { if (!(await findUpdate())) toast('У вас последняя версия'); } catch (err) { console.warn(err); toast('Не удалось проверить обновления', { error: true }); }
+  b.disabled = false;
+};
+const installUpdate = async (e) => {
+  e.currentTarget.disabled = true;
+  try { await S.update.install(); } catch (err) { S.update = null; render(); toast('Обновление не установилось: ' + (err?.message || err), { error: true }); }
+};
+const updateBar = () => S.update && h('div.watchbar', { role: 'status' },
+  h('b', {}, `Готово обновление ${S.update.version}`),
+  S.stream.on && h('span.muted', {}, 'Эфир прервётся, после перезапуска начните его снова'),
+  h('button.btn.primary', { onclick: installUpdate }, 'Обновить и перезапустить'));
+if (isTauri()) {
+  getVersion().then((v) => { S.version = v; });
+  const quiet = () => findUpdate().catch((e) => console.warn('update check:', e));
+  quiet();
+  setInterval(quiet, 4 * 3600_000);
+}
+
 function settingsModal() {
   const fps = +localStorage.fps || 30;
   const close = () => { S.settings = false; render(); };
@@ -432,6 +466,8 @@ function settingsModal() {
     h('p.muted', { style: 'font-size:12px' }, 'Применится при следующем открытии окна аватара.'),
     h('h2', {}, 'Сервер'),
     h('div', { style: 'overflow-wrap:anywhere' }, session.server),
+    isTauri() && h('h2', {}, 'Версия'),
+    isTauri() && h('div', { style: 'display:flex;gap:12px;align-items:center' }, S.version, h('button.btn', { onclick: checkNow }, 'Проверить обновления')),
     h('p.muted', { style: 'font-size:12px' }, 'Закрытие главного окна сворачивает приложение в трей: эфир и окно друга продолжают работать.'),
     h('div', { style: 'display:flex;gap:8px;margin-top:20px' }, session.token ? h('button.btn.danger', { onclick: () => { S.settings = false; logout(); } }, 'Выйти из аккаунта') : h('button.btn', { onclick: () => { S.settings = false; logout(); } }, 'Войти или зарегистрироваться'), h('button.btn.primary', { style: 'margin-left:auto', onclick: close }, 'Готово'))));
 }
@@ -445,6 +481,7 @@ function render() {
   const nav = (id, label, extra) => h('button.nav', { class: S.page === id ? 'on' : '', onclick: () => go(id) }, label, extra);
   const me = session.user ?? { tag: 'Без входа#' };
   const main = h('main.main', {},
+    updateBar(),
     S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
       h('button.btn', { onclick: () => emitTo('overlay', 'overlay-toggle-lock') }, 'Закрепить / переместить'),
       h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { emitTo('overlay', 'overlay-toggle-top'); setTimeout(render, 150); } },
