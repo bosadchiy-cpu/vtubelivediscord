@@ -35,6 +35,7 @@ const S = {
   settings: false,
   version: '',
   update: null, // downloaded and verified, waits for a click
+  updating: '', // what the update check is doing right now
 };
 let ws = null;
 
@@ -459,19 +460,30 @@ if (isTauri()) {
 }
 
 // ---------- updates ----------
-// Checked at start and every 4 hours. The download is quiet; installing closes the app for a few
-// seconds, so it waits for a click. The updater refuses a file not signed with our key.
+// Checked at start and every 4 hours. The download shows only in the settings; installing closes the app
+// for a few seconds, so it waits for a click. The updater refuses a file not signed with our key.
 let checking = null;
+const updateButton = () => h('button.btn.update', { onclick: checkNow, disabled: !!S.updating }, S.updating || 'Проверить обновления');
+const updating = (text) => { S.updating = text; app.querySelector('.update')?.replaceWith(updateButton()); };
 const findUpdate = () => (checking ??= (async () => {
-  const u = S.update ? null : await check({ timeout: 30_000 });
-  if (u) { await u.download(undefined, { timeout: 30 * 60_000 }); S.update = u; render(); }
-  return !!S.update;
-})().finally(() => { checking = null; }));
-const checkNow = async (e) => {
-  const b = e.currentTarget;
-  b.disabled = true;
-  try { if (!(await findUpdate())) toast('У вас последняя версия'); } catch (err) { console.warn(err); toast('Не удалось проверить обновления', { error: true }); }
-  b.disabled = false;
+  if (S.update) return true;
+  updating('Проверяю…');
+  const u = await check({ timeout: 30_000 });
+  if (!u) return false;
+  let got = 0, all = 0;
+  updating(`Скачиваю ${u.version}…`);
+  await u.download(({ event, data }) => {
+    if (event === 'Started') all = data.contentLength;
+    if (event !== 'Progress') return;
+    got += data.chunkLength;
+    const text = all ? `Скачиваю ${u.version}: ${Math.floor((got / all) * 100)}%` : S.updating;
+    if (text !== S.updating) updating(text);
+  }, { timeout: 30 * 60_000 });
+  S.update = u;
+  return true;
+})().finally(() => { checking = null; updating(''); if (S.update) render(); }));
+const checkNow = async () => {
+  try { if (!(await findUpdate())) toast('У вас последняя версия'); } catch (err) { console.warn(err); toast('Не удалось проверить или скачать обновление. Проверьте интернет и попробуйте ещё раз', { error: true }); }
 };
 const installUpdate = async () => {
   const u = S.update;
@@ -505,7 +517,8 @@ function settingsModal() {
     h('h2', {}, 'Сервер'),
     h('div', { style: 'overflow-wrap:anywhere' }, session.server),
     isTauri() && h('h2', {}, 'Версия'),
-    isTauri() && h('div', { style: 'display:flex;gap:12px;align-items:center' }, S.version, h('button.btn', { onclick: checkNow }, 'Проверить обновления')),
+    isTauri() && h('div', { style: 'display:flex;gap:12px;align-items:center' }, S.version, !S.update && updateButton()),
+    updateBar(),
     h('p.muted', { style: 'font-size:12px' }, 'Закрытие главного окна сворачивает приложение в трей: эфир и окно друга продолжают работать.'),
     h('div', { style: 'display:flex;gap:8px;margin-top:20px' }, session.token ? h('button.btn.danger', { onclick: () => { S.settings = false; logout(); } }, 'Выйти из аккаунта') : h('button.btn', { onclick: () => { S.settings = false; logout(); } }, 'Войти или зарегистрироваться'), h('button.btn.primary', { style: 'margin-left:auto', onclick: close }, 'Готово'))));
 }
@@ -520,7 +533,7 @@ function render() {
   const me = session.user ?? { tag: 'Без входа#' };
   const main = h('main.main', {},
     updateBar(),
-    S.watching && h('div.watchbar', { style: 'flex-wrap:wrap' }, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
+    S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
       h('button.btn', { onclick: () => emitTo('overlay', 'overlay-toggle-lock') }, 'Закрепить / переместить'),
       h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { emitTo('overlay', 'overlay-toggle-top'); setTimeout(render, 150); } },
         localStorage.overlayOnTop !== '0' ? 'Поверх окон: вкл' : 'Поверх окон: выкл'),

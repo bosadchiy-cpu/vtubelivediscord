@@ -17,6 +17,8 @@ let tracker = null,
   delegate = '',
   previous = 0,
   out = null, // port to the other worker
+  withHands = false,
+  looking = false, // the page asked how bright the picture is
   fails = 0,
   failedAt = 0,
   epoch = 0;
@@ -211,7 +213,7 @@ function tick() {
   }
 }
 
-function detect(image, withHands) {
+function detect(image) {
   const t0 = performance.now();
   try {
     previous = Math.max(previous + 1, performance.now());
@@ -243,25 +245,42 @@ function detect(image, withHands) {
       }
       out.postMessage({ hands: list, face, aspect });
     }
-    postMessage({ done: true, ms: performance.now() - t0 });
+    return performance.now() - t0;
   } catch (e) {
     recover(e);
-    postMessage({ done: true, ms: 0 });
-  } finally {
-    image.close();
+    return 0;
   }
+}
+/** How bright the picture is, 0 to 255. */
+function look(image) {
+  try {
+    const eye = new OffscreenCanvas(16, 12).getContext('2d', { willReadFrequently: true });
+    eye.drawImage(image, 0, 0, 16, 12);
+    return eye.getImageData(0, 0, 16, 12).data.reduce((sum, x, i) => sum + (i % 4 === 1 ? x / 192 : 0), 0); // green
+  } catch {} // a failed look must not stop the camera
+}
+/** The camera's frames come straight from the browser, always the freshest one, until the page stops the camera. */
+async function read(frames) {
+  try {
+    for (;;) {
+      const { done, value } = await frames.read();
+      if (done) return;
+      const ms = tracker ? detect(value) : 0; // without one: it is being built anew
+      postMessage({ done: true, ms, at: value.timestamp / 1000, light: looking ? look(value) : undefined });
+      looking = false;
+      value.close();
+    }
+  } catch (e) { postMessage({ lost: e.message }); }
 }
 
 async function detector({ data: m }) {
-  try {
-    if (m.t === 'init') {
-      out = m.port;
-      await createTracker();
-      return postMessage({ ready: true, poses: buttons, delegate });
-    }
-    if (tracker) return detect(m.image, m.hands);
-    m.image.close();
-    postMessage({ done: true, ms: 0 }); // restarting: the page waits for an answer to every frame
+  if (m.options) withHands = m.options.hands;
+  if (m.t === 'look') looking = true;
+  if (m.t === 'camera') read(m.camera.getReader());
+  if (m.t === 'init') try {
+    out = m.port;
+    await createTracker();
+    postMessage({ ready: true, poses: buttons, delegate });
   } catch (e) {
     postMessage({ error: String(e) });
   }

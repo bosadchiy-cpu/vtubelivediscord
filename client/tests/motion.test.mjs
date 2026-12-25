@@ -338,11 +338,11 @@ test('a big squinting smile is joy, not gloating or irritation', () => {
 });
 
 import { acceptFrame } from '../src/facelink/index.js';
-test('uneven camera timing keeps the chosen rate (the old strict gap halved 30 FPS to 15)', () => {
+test('unevenly drawn pictures keep the chosen rate (a strict gap halves 30 FPS to 15)', () => {
   const rate = (gaps, fps) => { let t = 0, prev = -1e9, n = 0; for (let i = 0; i < 300; i++) { t += gaps[i % gaps.length]; if (acceptFrame(t, prev, fps)) { prev = t; n++; } } return (n * 1000) / t; };
-  assert.ok(rate([25, 41.6], 30) > 29, '30 FPS camera with jitter');
-  assert.ok(Math.abs(rate([16.7], 30) - 30) < 1, '60 FPS camera limited to 30');
-  assert.ok(Math.abs(rate([33.3], 15) - 15) < 1, '30 FPS camera limited to 15');
+  assert.ok(rate([25, 41.6], 30) > 29, '30 pictures a second with jitter');
+  assert.ok(Math.abs(rate([16.7], 30) - 30) < 1, '60 a second limited to 30');
+  assert.ok(Math.abs(rate([33.3], 15) - 15) < 1, '30 a second limited to 15');
 });
 
 test('the smile shape eases in and stops at 60%, where the ARKit grin starts to look stretched', () => {
@@ -350,16 +350,6 @@ test('the smile shape eases in and stops at 60%, where the ARKit grin starts to 
   assert.ok(full.MouthSmileLeft > 0.55 && full.MouthSmileLeft <= 0.6);
   const mild = webcam({ MouthSmileLeft: 0.2, MouthSmileRight: 0.2 }, { auto: 0 });
   assert.ok(mild.MouthSmileLeft > 0.25, 'a mild smile still shows ' + mild.MouthSmileLeft.toFixed(2));
-});
-
-import { exposureFor } from '../src/facelink/index.js';
-test('exposure is shortened only when it does not fit the frame interval (real webcam: 62.5 ms at 30 FPS)', () => {
-  const caps = { exposureMode: ['continuous', 'manual'], exposureTime: { min: 1.22, max: 10000 } };
-  assert.equal(exposureFor({ exposureTime: 625 }, caps, 30), 316, '31.6 ms fits 33.3 ms frames');
-  assert.equal(exposureFor({ exposureTime: 200 }, caps, 30), null, 'already short enough');
-  assert.equal(exposureFor({ exposureTime: 625 }, caps, 60), 158);
-  assert.equal(exposureFor({ exposureTime: 625 }, { exposureMode: ['continuous'] }, 30), null, 'camera without manual exposure');
-  assert.equal(exposureFor({}, caps, 30), null, 'no reported exposure');
 });
 
 // Mouth by voice: mic levels (dBFS per 20 ms) drive the speech opening; the camera barely sees the jaw.

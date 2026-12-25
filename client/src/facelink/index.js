@@ -26,58 +26,97 @@ if (!prefs.mirror160) {
   // Up to 1.5.0 a camera that was on when the program was closed kept our short exposure. Which one is not known: the first one opened gets its own back.
   try { if (usedBefore) localStorage.exposureHeld = 'any'; localStorage.facelink = JSON.stringify(prefs); } catch {}
 }
-export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); worker?.postMessage({ t: 'settings', options: prefs }); };
+export const savePrefs = () => { localStorage.facelink = JSON.stringify(prefs); for (const w of [worker, detector]) w?.postMessage({ t: 'settings', options: prefs }); };
 
 // mode: 'off' | 'loading' | 'camera' | 'demo'
-export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, camReal: 0, ms: 0, delegate: '', ui: null, error: '', micNote: '', waiting: false, poses: [], dropBusy: 0, dropRate: 0 };
+export const state = { mode: 'off', pose: '', fps: 0, camFps: 0, camReal: 0, ms: 0, delegate: '', ui: null, error: '', micNote: '', waiting: false, poses: [], noHold: false };
 export const FPS_CHOICES = [15, 30, 60];
 export const RATE_CHOICES = [30, 60];
 export const pushRate = () => { if (isTauri()) invoke('set_stream_fps', { fps: prefs.rate }).catch(() => {}); };
 /** Frame rate of the avatar itself (tracker output, preview, OBS window, stream), whatever the camera delivers. */
 export function setRate(n) { prefs.rate = n; savePrefs(); pushRate(); }
-/** Exposure (100 µs units, as MediaStreamTrack reports it) that still fits the frame interval, or null when
- *  nothing needs to change. Auto-exposure measured on a real webcam: 62.5 ms per frame, so a promised
- *  30 FPS arrived as 15; manual exposure up to ~31 ms gave a full 30. */
-export function exposureFor(settings, caps, fps) {
-  if (!caps?.exposureMode?.includes('manual') || !caps.exposureTime || !(settings?.exposureTime > 0)) return null;
-  const limit = Math.floor((10000 / fps) * 0.95);
-  if (settings.exposureTime <= limit) return null;
-  return Math.max(caps.exposureTime.min, Math.min(caps.exposureTime.max, limit));
-}
+// ---------- holding the frame rate ----------
+// In poor light a camera's automatic exposure takes longer than a frame, and the camera slows down (measured: 62.5 ms,
+// a promised 30 FPS arrived as 15). A shorter manual exposure brings the full rate back.
 // localStorage.exposureHeld: the camera whose exposure we hold. A camera keeps it after the program ends, so this must outlive us too.
-let exposureTimer = null, exposureBusy = false, exposureGaveUp = false;
-async function holdExposure() {
-  const track = stream?.getVideoTracks()[0];
+let exposureTimer = null, exposureBusy = false, exposureGaveUp = false, slowFor = 0, releases = 0;
+// Between the last frames looked at: [ms by the camera's clock, frames of the camera, ms by ours]. The browser counts the camera's own frames, a slow detector
+// misses some; the count is read when the answer gets here, late on a busy page, so it goes with our clock.
+const gaps = [];
+let seenAt = 0, seenN = 0, toldAt = 0;
+/** Usual ms between the camera's frames, without the three longest gaps; 0 while there are too few to tell. */
+const pace = () => {
+  if (gaps.length < 10) return 0;
+  const ms = gaps.map((g) => g[0]).sort((a, b) => a - b), sum = (list) => list.reduce((a, b) => a + b, 0);
+  return Math.min(sum(ms.slice(0, -3)) / (ms.length - 3), sum(gaps.map((g) => g[2])) / sum(gaps.map((g) => g[1])));
+};
+const frameMs = () => 1000 / Math.min(prefs.fps, state.camFps || prefs.fps);
+const slow = () => pace() > frameMs() * 1.1;
+// How bright the held picture is, 0 to 255, once a second, and how bright it was in the dark: only this tells that the light is back.
+let light = 0, dark = 0, tooBright = 0, patience = 3;
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+async function holdExposure(first) {
+  const track = stream?.getVideoTracks()[0], caps = track?.getCapabilities?.();
   if (!track || !prefs.holdFps || exposureBusy || exposureGaveUp) return;
-  const t = exposureFor(track.getSettings(), track.getCapabilities?.(), prefs.fps);
-  if (t == null) return;
-  // Cameras snap the time to their own steps, and some round up (the measured one only takes 2^n s:
-  // 31.6 ms became 62.5, 31.25 ms gave 30 FPS). Step down until the camera reports a time that fits.
-  const caps = track.getCapabilities(), limit = Math.floor((10000 / prefs.fps) * 0.95);
+  if (state.exposure) detector.postMessage({ t: 'look' });
+  // 1.7 times the grey level is about three times the light: automatic exposure fits into a frame again.
+  tooBright = state.exposure && light > Math.min(190, Math.max(60, dark * 1.7)) ? tooBright + 1 : 0;
+  if (tooBright === patience) { patience *= 2; return releaseExposure(track); } // longer each time, for light that comes and goes
+  slowFor = slow() ? slowFor + 1 : 0;
+  if (!first && slowFor !== 10 && (slowFor !== 2 || state.exposure)) return;
+  if (!caps?.exposureMode?.includes('manual') || !caps.exposureTime) { state.noHold = true; return; }
+  const limit = Math.floor(frameMs() * 9.5), now = () => track.getSettings(), turn = releases; // times in units of 100 µs
+  const gone = () => releases !== turn || stream?.getVideoTracks()[0] !== track; // handed back meanwhile
+  const set = async (time) => {
+    localStorage.exposureHeld = now().deviceId;
+    await track.applyConstraints({ advanced: [{ exposureMode: 'manual' }, { exposureTime: Math.max(caps.exposureTime.min, time) }] });
+    await wait(250);
+  };
+  const fast = async () => { gaps.length = 0; for (let k = 0; k < 8 && !gone() && gaps.length < 10; k++) await wait(250); return pace() && !slow(); };
   exposureBusy = true;
   try {
-    localStorage.exposureHeld = track.getSettings().deviceId;
-    for (let i = 0, v = t; i < 10; i++, v *= 0.9) {
-      await track.applyConstraints({ advanced: [{ exposureMode: 'manual' }, { exposureTime: Math.max(caps.exposureTime.min, v) }] });
-      await new Promise((r) => setTimeout(r, 250));
-      if (!prefs.holdFps || stream?.getVideoTracks()[0] !== track) return; // handed back meanwhile
-      if (track.getSettings().exposureTime <= limit) break;
+    // The browser reads the time only when something is set (it went on saying 31 ms at 15 FPS): set the same mode again.
+    await track.applyConstraints({ advanced: [{ exposureMode: now().exposureMode }] });
+    if (gone()) return;
+    const told = now().exposureTime > limit;
+    if (!told) {
+      // Held already, set by the person, or something else is slow. Some cameras call a long time short, though: if it lasts,
+      // set the time it names. A true one changes nothing; with a false one the frames come faster.
+      if (slowFor !== 10 || state.exposure || now().exposureMode === 'manual') return;
+      await set(now().exposureTime || limit);
     }
-    if (track.getSettings().exposureTime > limit) { exposureGaveUp = true; await releaseExposure(track); return; } // camera ignores it: stop trying
-    state.exposure = Math.round(track.getSettings().exposureTime / 10);
-    emit({ fps: state.fps });
-  } catch {} finally { exposureBusy = false; }
+    // Cameras snap the time to their own steps, and some round up (the measured one takes 2^n s: 31.6 ms became 62.5,
+    // 28.5 ms became 31.25). Step down until the time fits; where the camera's word is worth nothing, until the frames do.
+    if (told || await fast()) for (let i = 0, v = limit; i < 12 && !gone(); i++, v *= told ? 0.9 : 0.7) {
+      await set(v);
+      if (gone() || now().exposureTime > limit || !told && !await fast()) continue;
+      if (gone()) return;
+      state.exposure = Math.round((now().exposureTime || v) / 10);
+      recount(); // the numbers under the preview are still those of the slow camera
+      return emit({ fps: state.fps });
+    }
+    if (gone()) return;
+    await releaseExposure(track);
+    exposureGaveUp = state.noHold = true;
+  } catch { state.noHold = true; } finally { exposureBusy = false; }
 }
 /** Hands exposure back to the camera (also when the option is switched off, or after a crash or quit while it was held). */
 export async function releaseExposure(track = stream?.getVideoTracks()[0]) {
+  releases++;
+  exposureGaveUp = state.noHold = false;
+  slowFor = gaps.length = state.exposure = light = dark = 0;
   if (!track || !localStorage.exposureHeld || localStorage.exposureHeld !== track.getSettings().deviceId) return;
-  state.exposure = 0;
-  // The mark stays while holdExposure is at work: it may shorten the time again after this.
+  // The mark stays while holdExposure is at work: it may be about to set the time.
   await track.applyConstraints({ advanced: [{ exposureMode: 'continuous' }] }).then(() => { if (!exposureBusy) delete localStorage.exposureHeld; }, () => {});
 }
 const videoConstraints = () => ({ width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: prefs.fps } });
 const reportCamFps = () => { state.camFps = Math.round(stream?.getVideoTracks()[0]?.getSettings().frameRate || 0); emit({ cam: state.camFps }); };
 
+/** Starts the numbers under the preview anew: the last second says nothing about a new rate or a camera that has just come back. */
+function recount() {
+  stamp = performance.now();
+  state.fps = state.camReal = frames = camFrames = msSum = 0;
+}
 /** Changes the camera frame rate on the fly (no restart); the camera may only offer some rates. */
 export async function setFps(n) {
   prefs.fps = n;
@@ -85,14 +124,15 @@ export async function setFps(n) {
   const track = stream?.getVideoTracks()[0];
   if (!track) return;
   await track.applyConstraints(videoConstraints()).catch(() => {});
-  await releaseExposure(track); // a new rate may allow a longer exposure: let auto settle, then check again
+  await releaseExposure(track); // a new rate may allow a longer exposure: the frames will tell
+  recount();
   reportCamFps();
 }
 const listeners = new Set();
 export const subscribe = (fn) => (listeners.add(fn), () => listeners.delete(fn));
 const emit = (what) => listeners.forEach((fn) => fn(what));
 
-let worker = null, detector = null, stream = null, reader = null, runId = 0, busy = false, prevSubmit = -1, frames = 0, stamp = 0, sendFailed = false, dropBusy = 0, dropRate = 0, camFrames = 0, msSum = 0, pending = null;
+let worker = null, detector = null, stream = null, runId = 0, frames = 0, stamp = 0, sendFailed = false, camFrames = 0, msSum = 0;
 
 /** Ports the frames go to, or an error text when the choice cannot work. */
 export function targets() {
@@ -153,27 +193,32 @@ function spawn() {
       state.delegate = d.delegate || '';
       state.mode = 'camera';
       worker.postMessage({ t: 'start', options: prefs });
-      stamp = performance.now();
-      frames = 0;
       emit({ status: true });
-      if (stream) read(id);
+      if (stream) handOver(id);
       return;
     }
     if (d.delegate) { state.delegate = d.delegate; return; } // the tracker restarted itself
+    if (!stream) return; // the last answer about a camera that is gone
+    if (d.lost) return lost(id, 'Камера остановилась: ' + d.lost + '.');
     if (d.done) {
-      busy = false;
+      const now = performance.now(), n = stream.getVideoTracks()[0].stats?.deliveredFrames ?? seenN + 1;
+      still = 0;
+      camFrames += n - seenN;
+      if (seenAt && gaps.push([d.at - seenAt, n - seenN, now - toldAt]) > 30) gaps.shift();
+      seenAt = d.at;
+      toldAt = now;
+      seenN = n;
+      if (d.light >= 0 && state.exposure) { light = d.light; dark ||= light; }
+      if (state.waiting) { Object.assign(state, { waiting: false, error: '', info: 'Камера снова работает.' }); emit({ status: true }); }
       frames++;
-      msSum += d.ms || 0;
-      const now = performance.now();
+      msSum += d.ms;
       if (now - stamp >= 1000) {
         const k = 1000 / (now - stamp);
-        Object.assign(state, { fps: Math.round(frames * k), camReal: Math.round(camFrames * k), ms: frames ? Math.round(msSum / frames) : 0, dropBusy, dropRate });
-        stamp = now; frames = dropBusy = dropRate = camFrames = msSum = 0;
+        // The lesser one: after a stall of this page the answers of several seconds come at once.
+        Object.assign(state, { fps: Math.round(Math.min(frames, camFrames) * k), camReal: Math.round(camFrames * k), ms: Math.round(msSum / frames) });
+        stamp = now; frames = camFrames = msSum = 0;
         emit({ fps: state.fps });
       }
-      // The freshest frame that arrived while the tracker was busy goes next, without waiting
-      // for the camera's next frame (that wait alone halved the rate when a frame took > 1/fps).
-      if (pending) { const p = pending; pending = null; detect(p); }
     }
   };
 }
@@ -183,12 +228,7 @@ function spawnDetector() {
   const { port1, port2 } = new MessageChannel();
   detector = Object.assign(new Worker(TRACKER, { name: 'detector' }), { onmessage: worker.onmessage, onerror: worker.onerror });
   worker.postMessage({ t: 'detector', port: port1 }, [port1]);
-  detector.postMessage({ t: 'init', port: port2 }, [port2]);
-}
-function detect(image) {
-  busy = true;
-  prevSubmit = performance.now();
-  detector.postMessage({ t: 'image', image, hands: prefs.hands }, [image]);
+  detector.postMessage({ t: 'init', port: port2, options: prefs }, [port2]);
 }
 
 function fail(id, text) {
@@ -210,47 +250,29 @@ export function stop(message = '', isError = false) {
   worker = detector = null;
   const s = detach();
   releaseExposure(s?.getVideoTracks()[0]).finally(() => s?.getTracks().forEach((t) => t.stop())); // releases the camera
-  busy = false;
-  pending?.close();
-  pending = null;
   Object.assign(state, { mode: 'off', pose: '', fps: 0, camFps: 0, ui: null, waiting: false, micNote: '', error: isError ? message : '', info: isError ? '' : message });
   emit({ status: true });
 }
 
-/** Rate limit for camera frames. Cameras deliver unevenly (e.g. 25 / 41 ms at 30 FPS), so a strict
- *  1000/fps gap dropped every other frame and halved processing to 15 FPS. Accept anything past
- *  60% of the interval: a 60 FPS camera at a 30 FPS choice still gets every second frame. */
+/** Rate limit for the avatar's pictures. Frames come unevenly (e.g. 25 / 41 ms at 30 FPS), so a strict 1000/fps gap
+ *  would drop every other one. Accept anything past 60% of the interval: of 60 FPS every second one is left at 30. */
 export const acceptFrame = (now, prev, fps) => now - prev >= (1000 / fps) * 0.6;
-// At most the chosen FPS, one frame in flight: the worker never queues stale frames.
-function submit(image, id) {
-  if (id !== runId || !worker) return image.close();
-  if (!acceptFrame(performance.now(), prevSubmit, prefs.fps)) { dropRate++; return image.close(); }
-  if (busy) { if (pending) { dropBusy++; pending.close(); } pending = image; return; }
-  detect(image);
-}
-
-// MediaStreamTrackProcessor is promise-driven, so it keeps reading frames while the window is hidden.
-async function read(id) {
-  const source = stream, track = source.getVideoTracks()[0];
-  const input = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable.getReader();
-  reader = input;
-  still = 0;
+/** The camera's frames go straight to the detector: this page, busy drawing, missed half of them on a slower PC.
+ *  The browser itself keeps to the chosen rate, and ends the stream together with the track. */
+function handOver(id) {
+  const track = stream.getVideoTracks()[0], camera = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 }).readable;
+  detector.postMessage({ t: 'camera', camera }, [camera]);
+  recount();
+  still = seenAt = 0;
+  let count = seenN = track.stats?.deliveredFrames ?? 0;
   clearInterval(watch);
   // Counts ticks, not time: a page that was frozen or asleep itself does not blame the camera.
   watch = setInterval(() => {
     if (voice?.ctx.state === 'suspended') voice.ctx.resume().catch(() => {});
+    const n = track.stats?.deliveredFrames ?? 0; // the detector says nothing for seconds while it starts
+    if (n !== count) { count = n; still = 0; }
     if (++still >= 4) lost(id, 'Камера не присылает кадры. Откройте шторку камеры, включите виртуальную камеру или закройте программу, которая её держит.');
   }, 1000);
-  try {
-    while (stream === source) {
-      const { done, value } = await input.read();
-      if (done) break;
-      still = 0;
-      camFrames++;
-      if (state.waiting) { Object.assign(state, { waiting: false, error: '', info: 'Камера снова работает.' }); emit({ status: true }); }
-      submit(value, id);
-    }
-  } catch (e) { if (stream === source) lost(id, 'Камера остановилась: ' + e.message + '.'); }
 }
 
 // ---------- opening, losing and getting back the camera ----------
@@ -267,7 +289,8 @@ async function openChosen(chosen, get) {
 }
 // WebView2 remembers a refusal and never asks again: forget it, so the next press shows the question.
 const forgetBlock = () => { if (isTauri()) invoke('allow_media').catch(() => {}); };
-const getCamera = (device) => navigator.mediaDevices.getUserMedia({ video: { deviceId: device ? { exact: device } : undefined, ...videoConstraints() }, audio: false });
+let asked = 0; // the rate the camera was opened with
+const getCamera = (device) => { asked = prefs.fps; return navigator.mediaDevices.getUserMedia({ video: { deviceId: device ? { exact: device } : undefined, ...videoConstraints() }, audio: false }); };
 function cameraError(e) {
   if (e.name === 'NotAllowedError') forgetBlock();
   return e.name === 'NotAllowedError' ? 'Доступ к камере запрещён. Нажмите «Включить камеру» ещё раз и разрешите доступ. Если вопрос не появился: «Параметры Windows → Конфиденциальность и защита → Камера» — включите доступ, в том числе для классических приложений.'
@@ -287,21 +310,21 @@ function attach(id, source) {
   // A camera without automatic exposure was not the one, and the browser refuses to set it: such a mark would never go away.
   if (localStorage.exposureHeld === 'any') localStorage.exposureHeld = track.getCapabilities?.().exposureMode?.includes('continuous') ? used.id : '';
   releaseExposure(track);
-  // Auto-exposure settles within a second and follows the light: check now and every 3 s.
-  exposureGaveUp = false;
-  exposureTimer = setInterval(holdExposure, 3000);
-  setTimeout(holdExposure, 1200);
+  patience = 3;
+  // Automatic exposure settles within a second and then follows the light.
+  exposureTimer = setInterval(holdExposure, 1000);
+  setTimeout(holdExposure, 1200, true);
   track.onended = () => { if (stream === source) lost(id, OFF); };
-  if (state.mode === 'camera') read(id);
+  if (asked !== prefs.fps) setFps(prefs.fps); // chosen while the camera was opening
+  if (state.mode === 'camera') handOver(id);
   emit({ devices: true }); // names are known only after the permission
 }
 function detach() {
   clearInterval(exposureTimer);
   clearInterval(watch);
   clearTimeout(retry);
-  reader?.cancel().catch(() => {});
   const s = stream;
-  reader = stream = null;
+  stream = null;
   return s;
 }
 /** The camera went away or silent while tracking: say so and try to get it back. */
