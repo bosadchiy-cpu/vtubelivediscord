@@ -5,6 +5,10 @@ import { Live2DModel, Cubism4ModelSettings } from 'pixi-live2d-display/cubism4';
 import { unzipSync, strFromU8 } from 'fflate';
 import { DEFAULT_VIEW } from './index.js';
 
+// PixiJS refuses to start under our Content-Security-Policy (no eval), but only its own shaders need eval;
+// Cubism draws with shaders of its own.
+PIXI.ShaderSystem.prototype.systemCheck = () => {};
+
 /** Turns the uploaded zip into a model3.json whose file references are blob: URLs. */
 function settingsFromZip(bytes, urls) {
   const files = unzipSync(new Uint8Array(bytes));
@@ -33,7 +37,7 @@ function settingsFromZip(bytes, urls) {
 }
 
 export async function createLive2d(canvas, bytes) {
-  const app = new PIXI.Application({ view: canvas, backgroundAlpha: 0, antialias: true, autoStart: false, resolution: 1, powerPreference: 'low-power' });
+  const app = new PIXI.Application({ view: canvas, backgroundAlpha: 0, antialias: true, autoStart: false, powerPreference: 'low-power' });
   const urls = [];
   const model = await Promise.resolve()
     .then(() => Live2DModel.from(settingsFromZip(bytes, urls), { autoInteract: false, autoUpdate: false }))
@@ -50,10 +54,16 @@ export async function createLive2d(canvas, bytes) {
 
   const baseW = model.width, baseH = model.height;
   let params = [], ver = -1;
-  let view = DEFAULT_VIEW, size = [1, 1];
+  let view = DEFAULT_VIEW, size = [1, 1], dpr = 0;
+  // Sharp at any screen scale; the same limit of 8 million pixels as in vrm.js.
+  function fit() {
+    const [w, h] = size;
+    dpr = devicePixelRatio;
+    app.renderer.resolution = Math.min(dpr, 2, Math.sqrt(8e6 / (w * h)));
+    app.renderer.resize(w, h);
+  }
   function layout() {
     const [w, h] = size;
-    app.renderer.resize(w, h);
     const s = h / (baseH * view.h);
     model.scale.set(s);
     // model.position is its top-left corner; put the chosen model point at the canvas centre
@@ -77,12 +87,13 @@ export async function createLive2d(canvas, bytes) {
       for (let i = 0; i < params.length; i++) params[i].target = params[i].min + (d.getUint16(2 + i * 2, true) / 65535) * params[i].span;
     },
     render(dt) {
+      if (devicePixelRatio !== dpr) fit(); // moved to a screen with another scale
       const a = 1 - Math.exp(-dt * 25);
       for (const p of params) p.value += (p.target - p.value) * a;
       model.update(dt * 1000);
       app.renderer.render(app.stage);
     },
-    resize(w, h) { size = [w, h]; layout(); },
+    resize(w, h) { size = [w, h]; fit(); layout(); },
     setView(v) { view = { ...DEFAULT_VIEW, ...v }; layout(); },
     dispose() {
       app.destroy(false, { children: true, texture: true, baseTexture: true });

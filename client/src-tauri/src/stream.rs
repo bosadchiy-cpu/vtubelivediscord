@@ -15,8 +15,8 @@ use std::{
     net::{SocketAddr, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -28,7 +28,9 @@ type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 type R<T> = Result<T, String>;
 type Emit = Box<dyn Fn(&str, Value) + Send>;
 
-const TICK: Duration = Duration::from_millis(33);
+/// Frames per second sent to viewers; outlives a stream, so it can be set before one starts.
+static FPS: AtomicU32 = AtomicU32::new(30);
+const SECOND: Duration = Duration::from_secs(1);
 const KEEPALIVE: Duration = Duration::from_secs(10);
 const PLUGIN: &str = "Avatar Link";
 
@@ -68,6 +70,11 @@ pub fn stop_stream(state: State<Streams>) {
     }
 }
 
+#[tauri::command]
+pub fn set_stream_fps(fps: u32) {
+    FPS.store(fps.clamp(30, 60), Relaxed);
+}
+
 /// Event sink + settings for one stream run (decoupled from Tauri so it can be tested headless).
 struct Ctx {
     emit: Emit,
@@ -102,6 +109,9 @@ fn run(cx: Ctx, cfg: StreamCfg, stop: Arc<AtomicBool>) {
         }))
         .unwrap_or_else(|_| Err("Внутренняя ошибка эфира, попробуйте ещё раз".into()));
         if let Err(e) = r {
+            if e.is_empty() {
+                break; // stopped while connecting
+            }
             if let Some(msg) = e.strip_prefix(FATAL) {
                 cx.status("error", msg);
                 break;
@@ -131,7 +141,34 @@ fn set_timeout(ws: &mut Ws, d: Duration) {
     };
 }
 
-fn connect_server(cfg: &StreamCfg) -> R<Ws> {
+fn set_nonblocking(ws: &mut Ws, on: bool) {
+    let _ = match ws.get_mut() {
+        MaybeTlsStream::Plain(s) => s.set_nonblocking(on),
+        MaybeTlsStream::Rustls(s) => s.get_mut().set_nonblocking(on),
+        _ => Ok(()),
+    };
+}
+
+/// On some networks a new connection now and then never completes while the next one takes 0.2 s:
+/// a fresh attempt joins every second, the first to connect wins.
+fn connect_tcp(addrs: &[SocketAddr], stop: &AtomicBool) -> R<TcpStream> {
+    let (tx, rx) = mpsc::channel();
+    for i in 0..80 {
+        if stop.load(Relaxed) {
+            return Err(String::new());
+        }
+        if i % 10 == 0 && i < 60 {
+            let (tx, addr) = (tx.clone(), addrs[i / 10 % addrs.len()]);
+            thread::spawn(move || TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map(|s| tx.send(s)));
+        }
+        if let Ok(s) = rx.recv_timeout(Duration::from_millis(100)) {
+            return Ok(s);
+        }
+    }
+    Err("нет соединения, проверьте интернет. Если включён VPN в режиме системного прокси, переключите его в режим TUN".into())
+}
+
+fn connect_server(cfg: &StreamCfg, stop: &AtomicBool) -> R<Ws> {
     use std::net::ToSocketAddrs;
     use tungstenite::client::IntoClientRequest;
     let url = format!("{}/ws", cfg.server.trim_end_matches('/').replacen("http", "ws", 1));
@@ -140,30 +177,36 @@ fn connect_server(cfg: &StreamCfg) -> R<Ws> {
     let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
     let down = |e: &dyn std::fmt::Display| format!("Сервер недоступен: {e}");
     // Every step has a time limit, so a stalled network never freezes the stream thread (and «Стоп»).
-    let tcp = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| down(&e))?
-        .find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(8)).ok())
-        .ok_or_else(|| down(&"нет соединения"))?;
+    let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs().map_err(|e| down(&e))?.collect();
+    let tcp = connect_tcp(&addrs, stop).map_err(|e| if e.is_empty() { e } else { down(&e) })?;
+    let _ = tcp.set_nodelay(true); // else small frames wait for the ACK of the previous one and arrive in bunches
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
     let (mut ws, _) = tungstenite::client_tls(req, tcp).map_err(|e| down(&e))?;
     set_timeout(&mut ws, Duration::from_secs(5));
     ws.send(Message::text(json!({ "t": "auth", "token": cfg.token }).to_string())).map_err(e2s)?;
     loop {
-        match ws.read().map_err(|_| "Сервер не ответил — войдите заново".to_string())? {
+        match ws.read().map_err(|_| "Сервер не ответил".to_string())? {
             Message::Text(t) if t.as_str().contains("\"ready\"") => break,
-            Message::Close(_) => return Err(fatal("Сессия истекла — выйдите и войдите заново")),
+            Message::Close(Some(f)) if u16::from(f.code) == 4001 => return Err(fatal("Сессия истекла — выйдите и войдите заново")),
+            Message::Close(_) => return Err("Сервер закрыл соединение".into()), // e.g. it restarts: try again
             _ => {}
         }
     }
     ws.send(Message::text(json!({ "t": "live", "model": cfg.model }).to_string())).map_err(e2s)?;
-    set_timeout(&mut ws, Duration::from_millis(1));
     Ok(ws)
 }
 
 /// Drains whatever the server sent (viewer count, errors) without blocking.
 fn pump(cx: &Ctx, ws: &mut Ws) -> R<()> {
+    // Not a 1 ms timeout: Windows rounds it up to its timer step, a frame's worth of waiting.
+    set_nonblocking(ws, true);
+    let r = drain(cx, ws);
+    set_nonblocking(ws, false);
+    let _ = ws.flush(); // pushes queued pongs
+    r
+}
+fn drain(cx: &Ctx, ws: &mut Ws) -> R<()> {
     loop {
         match ws.read() {
             Ok(Message::Text(t)) => {
@@ -179,10 +222,7 @@ fn pump(cx: &Ctx, ws: &mut Ws) -> R<()> {
             Ok(Message::Close(Some(f))) if u16::from(f.code) == 4002 => return Err(fatal("Эфир с этого аккаунта запущен в другом месте")),
             Ok(Message::Close(_)) => return Err("Сервер закрыл соединение".into()),
             Ok(_) => {}
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                let _ = ws.flush(); // pushes queued pongs
-                return Ok(());
-            }
+            Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
             Err(e) => return Err(format!("Связь с сервером потеряна: {e}")),
         }
     }
@@ -224,6 +264,9 @@ struct Vmc {
     bval: Vec<f32>,
     dirty: bool,
     ver: u8,
+    fps: u32,
+    /// The last datagram completed a frame (closed it with Blend/Apply).
+    applied: bool,
 }
 
 /// Index of a bone or blend name, added on first sight. Capped so a stray local sender cannot grow the
@@ -268,6 +311,7 @@ impl Vmc {
                 }
                 self.bval[i] = *v;
             }
+            ("/VMC/Ext/Blend/Apply", _) => self.applied = true,
             _ => {}
         }
     }
@@ -280,13 +324,13 @@ impl Vmc {
     fn relax(&mut self) {
         self.bval.iter_mut().for_each(|v| *v = 0.);
     }
-    fn take_schema(&mut self) -> Option<String> {
-        if !self.dirty {
+    fn take_schema(&mut self, fps: u32) -> Option<String> {
+        if !self.dirty && (self.fps == fps || self.bones.is_empty()) {
             return None;
         }
-        self.dirty = false;
+        (self.dirty, self.fps) = (false, fps);
         self.ver = self.ver.wrapping_add(1);
-        Some(json!({ "t": "schema", "v": self.ver, "bones": self.bones, "blends": self.blends }).to_string())
+        Some(json!({ "t": "schema", "v": self.ver, "bones": self.bones, "blends": self.blends, "meta": { "fps": fps } }).to_string())
     }
     fn pack(&self) -> Vec<u8> {
         let mut f = Vec::with_capacity(14 + self.rot.len() * 8 + self.bval.len());
@@ -331,22 +375,40 @@ impl Sources {
     }
 }
 
+/// If a complete frame may go out now, returns the time its slot counts from. A frame may come a quarter of
+/// a slot early, and a late one leaves as much credit, so the next one, on time again, is not taken for an early one.
+fn pace(slot: Instant, now: Instant, step: Duration) -> Option<Instant> {
+    let since = now - slot;
+    (since >= step * 3 / 4).then(|| now - since.saturating_sub(step).min(step / 4))
+}
+
+fn port_error(port: u16, e: &std::io::Error) -> String {
+    match e.kind() {
+        ErrorKind::AddrInUse => format!("Порт {port} занят другой программой: закройте её или укажите другой порт на странице «Эфир»"),
+        ErrorKind::PermissionDenied => format!("Windows не даёт занять порт {port}: закройте программу, которая его использует, или укажите другой порт на странице «Эфир»"),
+        _ => format!("Не удалось открыть порт {port}, укажите другой на странице «Эфир»: {e}"),
+    }
+}
+
 fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
-    let sock = UdpSocket::bind(("127.0.0.1", cfg.vmc_port))
-        .map_err(|e| format!("Порт {} занят другой программой: {e}", cfg.vmc_port))?;
-    let mut ws = connect_server(cfg)?;
+    let sock = UdpSocket::bind(("127.0.0.1", cfg.vmc_port)).map_err(|e| port_error(cfg.vmc_port, &e))?;
+    let mut ws = connect_server(cfg, stop)?;
     let (mut st, mut tx) = (Vmc::default(), Sender::new());
     let mut buf = vec![0u8; 65536];
-    let mut next = Instant::now() + TICK;
+    let (mut slot, mut tick) = (Instant::now(), Instant::now());
     let mut last_data: Option<Instant> = None;
-    let mut live = false;
+    let (mut live, mut fresh) = (false, false);
     let mut sources = Sources::default();
     cx.status("waiting", &format!("Ждём данные VMC на порту {} — включите отправку в VSeeFace или веб-камеру на странице «Трекинг»", cfg.vmc_port));
     while !stop.load(Relaxed) {
         let now = Instant::now();
-        if now < next {
+        let fps = FPS.load(Relaxed);
+        let step = SECOND / fps;
+        // A frame that comes too early goes out only if no other follows: the tracker's last one is neutral.
+        let ready = if std::mem::take(&mut fresh) && st.applied { pace(slot, now, step) } else { None };
+        if ready.is_none() && now < tick {
             // Block on UDP until the next tick: zero CPU while idle.
-            let _ = sock.set_read_timeout(Some((next - now).max(Duration::from_millis(1))));
+            let _ = sock.set_read_timeout(Some((tick - now).max(Duration::from_millis(1))));
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 if let Ok((_, p)) = rosc::decoder::decode_udp(&buf[..n]) {
                     match sources.packet(from, Instant::now()) {
@@ -357,7 +419,9 @@ fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
                         }
                         Source::Same => {}
                     }
+                    st.applied = false;
                     st.apply(&p);
+                    fresh = true;
                     last_data = Some(Instant::now());
                     if !live && sources.conflict_at.is_none() {
                         live = true;
@@ -367,7 +431,11 @@ fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
             }
             continue;
         }
-        next = if next + TICK > now { next + TICK } else { now + TICK };
+        if let Some(t) = ready {
+            slot = t;
+        }
+        // Complete frames set the pace; the timer fills in for senders that close them seldom or never, and for idle work.
+        tick = if ready.is_some() { now + step * 3 / 2 } else if tick + step > now { tick + step } else { now + step };
         if let Err(e) = pump(cx, &mut ws) {
             finish(ws);
             return Err(e);
@@ -381,7 +449,7 @@ fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
             st.relax();
             cx.status("waiting", "Нет данных VMC — проверьте VSeeFace или трекинг с веб-камеры");
         }
-        if let Some(s) = st.take_schema() {
+        if let Some(s) = st.take_schema(fps) {
             ws.send(Message::text(s)).map_err(e2s)?;
         }
         if !st.bones.is_empty() {
@@ -443,13 +511,14 @@ fn session_vts(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
         .map_err(|_| "VTube Studio не отвечает — включите API в его настройках (порт 8001)".to_string())?;
     set_timeout(&mut vts, Duration::from_secs(3));
     vts_auth(cx, &mut vts, stop)?;
-    let mut ws = connect_server(cfg)?;
+    let mut ws = connect_server(cfg, stop)?;
     let mut tx = Sender::new();
     let mut params: Vec<(String, f64, f64)> = Vec::new();
-    let mut ver: u8 = 0;
+    let (mut ver, mut sent_fps) = (0u8, 0);
     let mut state = "";
     while !stop.load(Relaxed) {
         let t0 = Instant::now();
+        let fps = FPS.load(Relaxed);
         if let Err(e) = pump(cx, &mut ws) {
             finish(ws);
             return Err(e);
@@ -464,14 +533,15 @@ fn session_vts(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
         let list = r["data"]["parameters"].as_array().cloned().unwrap_or_default();
         if loaded && !list.is_empty() {
             let same = list.len() == params.len() && list.iter().zip(&params).all(|(p, (n, ..))| p["name"] == n.as_str());
-            if !same {
+            if !same || sent_fps != fps {
+                sent_fps = fps;
                 params = list
                     .iter()
                     .map(|p| (p["name"].as_str().unwrap_or("").to_string(), p["min"].as_f64().unwrap_or(0.), p["max"].as_f64().unwrap_or(1.)))
                     .collect();
                 ver = ver.wrapping_add(1);
                 let names: Vec<_> = params.iter().map(|(n, a, b)| json!([n, a, b])).collect();
-                ws.send(Message::text(json!({ "t": "schema", "v": ver, "params": names }).to_string())).map_err(e2s)?;
+                ws.send(Message::text(json!({ "t": "schema", "v": ver, "params": names, "meta": { "fps": fps } }).to_string())).map_err(e2s)?;
             }
             let mut f = Vec::with_capacity(2 + params.len() * 2);
             f.extend([2, ver]);
@@ -482,7 +552,7 @@ fn session_vts(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
             }
             tx.frame(&mut ws, f)?;
         }
-        thread::sleep(TICK.saturating_sub(t0.elapsed()));
+        thread::sleep((SECOND / fps).saturating_sub(t0.elapsed()));
     }
     finish(ws);
     Ok(())
@@ -546,12 +616,12 @@ mod tests {
         let mut v = Vmc::default();
         v.apply(&bone("Hips", [0., 0., 0., 1.]));
         v.apply(&msg("/VMC/Ext/Blend/Val", vec![OscType::String("Joy".into()), OscType::Float(0.8)]));
-        let old = serde_json::from_str::<Value>(&v.take_schema().unwrap()).unwrap()["v"].as_u64().unwrap();
+        let old = serde_json::from_str::<Value>(&v.take_schema(30).unwrap()).unwrap()["v"].as_u64().unwrap();
         v.relax();
         assert_eq!(v.bval, [0.0], "silence relaxes expressions");
         v.reset();
         v.apply(&bone("Head", [0., 0., 0., 1.]));
-        let s: Value = serde_json::from_str(&v.take_schema().unwrap()).unwrap();
+        let s: Value = serde_json::from_str(&v.take_schema(30).unwrap()).unwrap();
         assert_eq!(s["bones"], json!(["Head"]), "VSeeFace leftovers are gone");
         assert_eq!(s["blends"], json!([]));
         assert!(s["v"].as_u64().unwrap() > old, "a new schema version, so viewers remap");
@@ -562,10 +632,10 @@ mod tests {
         let mut v = Vmc::default();
         let blend = OscPacket::Message(OscMessage { addr: "/VMC/Ext/Blend/Val".into(), args: vec![OscType::String("A".into()), OscType::Float(0.5)] });
         v.apply(&OscPacket::Bundle(OscBundle { timetag: OscTime { seconds: 0, fractional: 0 }, content: vec![bone("Hips", [0., 0., 0., -1.]), blend] }));
-        let s: Value = serde_json::from_str(&v.take_schema().unwrap()).unwrap();
+        let s: Value = serde_json::from_str(&v.take_schema(30).unwrap()).unwrap();
         assert_eq!(s["v"], 1);
         assert_eq!(s["bones"], json!(["Hips"]));
-        assert!(v.take_schema().is_none(), "schema only resent on change");
+        assert!(v.take_schema(30).is_none(), "schema only resent on change");
         let f = v.pack();
         assert_eq!(f.len(), 2 + 12 + 8 + 1);
         assert_eq!(&f[..2], &[1, 1]);
@@ -573,7 +643,157 @@ mod tests {
         assert_eq!(i16::from_le_bytes(f[20..22].try_into().unwrap()), 32767); // w flipped positive
         assert_eq!(f[22], 128);
         v.apply(&bone("Head", [0., 0., 0., 1.]));
-        assert_eq!(serde_json::from_str::<Value>(&v.take_schema().unwrap()).unwrap()["v"], 2);
+        assert_eq!(serde_json::from_str::<Value>(&v.take_schema(30).unwrap()).unwrap()["v"], 2);
+    }
+
+    /// Average rate and longest gap (ms) of what goes out for a source with this period and jitter.
+    fn paced(period: f64, jitter: f64, fps: u32) -> (f64, f64) {
+        let t0 = Instant::now();
+        let (mut slot, mut sent) = (t0, vec![]);
+        for i in 1..1000 {
+            let at = period * i as f64 + jitter * [0., 1., -1., 0.5, -0.5][i % 5];
+            if let Some(t) = pace(slot, t0 + Duration::from_secs_f64(at / 1000.), SECOND / fps) {
+                slot = t;
+                sent.push(at);
+            }
+        }
+        sent.drain(..5); // one early frame may drop out until the slot has found the source's phase
+        let gap = sent.windows(2).map(|w| w[1] - w[0]).fold(0., f64::max);
+        ((sent.len() - 1) as f64 * 1000. / (sent[sent.len() - 1] - sent[0]), gap)
+    }
+
+    #[test]
+    fn frames_go_out_evenly_at_the_chosen_rate() {
+        for (period, jitter, fps, rate, gap) in [
+            (16., 0., 60, 62.5, 16.1),
+            (16., 0., 30, 31.25, 32.1), // every second frame, not a beat of 16 and 48
+            (33., 0., 60, 30.3, 33.1),
+            (33., 0., 30, 30.3, 33.1),
+            (31., 2., 30, 32.3, 34.1), // the webcam tracker at 30
+            (20., 0., 30, 33.3, 40.1), // 20 and 40 ms in turn
+            (16.7, 3., 60, 59.9, 23.), // no frame lost to jitter
+            (33.3, 5., 30, 30., 44.),
+        ] {
+            let (r, g) = paced(period, jitter, fps);
+            assert!((r - rate).abs() < 0.3 && g < gap, "{period} ms ±{jitter} at {fps}: {r:.1} FPS, longest gap {g:.1}");
+        }
+    }
+
+    /// A running stream with a local WebSocket peer as the server. Returns the peer, a VMC sender, and the way to end it.
+    fn streaming() -> (WebSocket<TcpStream>, impl Fn(&OscPacket), impl FnOnce()) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let vmc_port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let cfg = StreamCfg { server: format!("http://{}", server.local_addr().unwrap()), token: String::new(), model: String::new(), kind: "vrm".into(), vmc_port };
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let h = thread::spawn(move || session_vmc(&Ctx { emit: Box::new(|_, _| {}), gen: 1, data_dir: PathBuf::new() }, &cfg, &st));
+        let (tcp, _) = server.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut peer = tungstenite::accept(tcp).unwrap();
+        peer.send(Message::text(r#"{"t":"ready"}"#)).unwrap();
+        let send = move |p: &OscPacket| { let _ = udp.send_to(&rosc::encoder::encode(p).unwrap(), ("127.0.0.1", vmc_port)); };
+        (peer, send, move || { stop.store(true, Relaxed); h.join().unwrap().unwrap(); })
+    }
+
+    /// The tracker ends with a neutral frame right after the last one: too early for its slot, but nothing follows it.
+    #[test]
+    fn the_last_frame_is_not_lost_when_it_comes_early() {
+        let (mut peer, send, end) = streaming();
+        let frame = |v: f32| send(&OscPacket::Bundle(OscBundle { timetag: OscTime { seconds: 0, fractional: 1 }, content: vec![
+            bone("Head", [0., 0., 0., 1.]),
+            OscPacket::Message(OscMessage { addr: "/VMC/Ext/Blend/Val".into(), args: vec![OscType::String("JawOpen".into()), OscType::Float(v)] }),
+            OscPacket::Message(OscMessage { addr: "/VMC/Ext/Blend/Apply".into(), args: vec![] }),
+        ] }));
+        let mut shown = |v: f32, again: bool| loop {
+            if again {
+                frame(v); // Windows may lose a datagram that arrives just when a receive times out
+                peer.send(Message::Ping(Default::default())).unwrap();
+            }
+            if let Message::Binary(b) = peer.read().expect("a frame") {
+                if *b.last().unwrap() == (v * 255.) as u8 {
+                    return Instant::now();
+                }
+            }
+        };
+        let open = shown(1., true);
+        frame(0.);
+        let late = shown(0., false) - open;
+        assert!(late < Duration::from_millis(500), "the open mouth stayed for {late:?}");
+        end();
+    }
+
+    /// VMC programs may send shapes, and the Apply after them, less often than bones, or stop sending them.
+    #[test]
+    fn bones_go_on_without_shapes() {
+        let (mut peer, send, end) = streaming();
+        let apply = OscPacket::Message(OscMessage { addr: "/VMC/Ext/Blend/Apply".into(), args: vec![] });
+        for i in 0..60 {
+            send(&bone("Head", [0., i as f32 / 100., 0., 1.]));
+            if i == 5 {
+                send(&apply);
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        peer.send(Message::Ping(Default::default())).unwrap();
+        let mut frames = 0;
+        loop {
+            match peer.read().unwrap() {
+                Message::Binary(_) => frames += 1,
+                Message::Pong(_) => break,
+                _ => {}
+            }
+        }
+        end();
+        assert!(frames > 20, "{frames} frames in a second");
+    }
+
+    /// UDP in, a local WebSocket peer as the server: the schema carries the rate and is sent again when it changes.
+    #[test]
+    fn a_rate_change_reaches_viewers_during_the_stream() {
+        let (mut peer, send, end) = streaming();
+        let mut schema = |fps: u32| {
+            set_stream_fps(fps);
+            loop {
+                send(&bone("Head", [0., 0., 0., 1.]));
+                peer.send(Message::Ping(Default::default())).unwrap(); // a pong comes back even when no frame changes
+                if let Message::Text(t) = peer.read().unwrap() {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["t"] == "schema" {
+                        return (v["v"].as_u64().unwrap(), v["meta"]["fps"].as_u64().unwrap());
+                    }
+                }
+            }
+        };
+        assert_eq!(schema(10), (1, 30), "clamped");
+        assert_eq!(schema(60), (2, 60));
+        end();
+        set_stream_fps(30);
+    }
+
+    #[test]
+    fn a_taken_port_says_what_to_do_and_a_dead_connection_is_tried_again() {
+        let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let e = port_error(port, &UdpSocket::bind(("127.0.0.1", port)).unwrap_err());
+        assert!(e.contains(&port.to_string()) && e.contains("укажите другой порт"), "{e}");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addrs = [closed, server.local_addr().unwrap()];
+        assert_eq!(connect_tcp(&addrs, &AtomicBool::new(false)).unwrap().peer_addr().unwrap(), addrs[1]);
+        assert_eq!(connect_tcp(&addrs, &AtomicBool::new(true)).unwrap_err(), "", "«Стоп» ends it without an error");
+    }
+
+    #[test]
+    fn only_an_expired_session_ends_the_stream_during_sign_in() {
+        for (code, is_fatal) in [(4001u16, true), (1012, false)] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let cfg = StreamCfg { server: format!("http://{}", server.local_addr().unwrap()), token: String::new(), model: String::new(), kind: "vrm".into(), vmc_port: 0 };
+            let h = thread::spawn(move || connect_server(&cfg, &AtomicBool::new(false)).err().unwrap());
+            let mut peer = tungstenite::accept(server.accept().unwrap().0).unwrap();
+            peer.close(Some(tungstenite::protocol::CloseFrame { code: code.into(), reason: "".into() })).unwrap();
+            assert_eq!(h.join().unwrap().starts_with(FATAL), is_fatal, "close code {code}");
+        }
     }
 
     /// TLS handshake + WebSocket upgrade against a real https server with a bad token:
@@ -584,7 +804,7 @@ mod tests {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cfg = StreamCfg { server: std::env::var("AL_TLS_SERVER").unwrap(), token: "invalid".into(), model: String::new(), kind: "vrm".into(), vmc_port: 0 };
-        let e = connect_server(&cfg).err().expect("bad token must be rejected");
+        let e = connect_server(&cfg, &AtomicBool::new(false)).err().expect("bad token must be rejected");
         assert!(e.contains("войдите заново"), "unexpected error: {e}");
     }
 

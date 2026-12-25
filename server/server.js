@@ -61,6 +61,13 @@ function userByToken(token) {
   if (!token) return null;
   return q('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user WHERE s.token = ?').get(sha(token)) ?? null;
 }
+// COLLATE NOCASE folds only Latin letters, so names are compared here.
+const sameTag = (name, disc) => q('SELECT * FROM users WHERE disc = ?').all(disc).filter((u) => u.name.toLowerCase() === name.toLowerCase());
+function userByTag(tag) {
+  const t = String(tag ?? '').trim().match(/^(.+)#(\d{1,4})$/);
+  const l = t ? sameTag(t[1], +t[2]) : [];
+  return l.find((u) => u.name === t[1]) ?? (l.length === 1 ? l[0] : undefined); // old accounts may differ only by case: never guess
+}
 const areFriends = (a, b) =>
   !!q("SELECT 1 FROM friends WHERE status='ok' AND ((a=? AND b=?) OR (a=? AND b=?))").get(a, b, b, a);
 const friendIds = (uid) =>
@@ -82,11 +89,13 @@ const lives = new Map();    // uid -> { ws, model, kind, schema }
 const watchers = new Map(); // streamer uid -> Set<ws>
 const views = new Map();    // streamer uid -> framing message (JSON), kept across stream restarts
 
-const sendTo = (uid, msg) => { const s = sockets.get(uid); if (s) for (const w of s) w.send(msg); };
+// A client that stopped reading is dropped before its queue eats the memory; it reconnects and gets the current state.
+const post = (w, msg) => (w.bufferedAmount > 1024 * 1024 ? w.terminate() : w.send(msg));
+const sendTo = (uid, msg) => { for (const w of sockets.get(uid) ?? []) post(w, msg); };
 const notifyFriends = (uid) => { for (const f of friendIds(uid)) sendTo(f, '{"t":"friends"}'); };
 function sendViewers(uid) {
   const l = lives.get(uid);
-  if (l) l.ws.send(JSON.stringify({ t: 'viewers', n: watchers.get(uid)?.size ?? 0 }));
+  if (l) post(l.ws, JSON.stringify({ t: 'viewers', n: watchers.get(uid)?.size ?? 0 }));
 }
 function unwatch(ws) {
   const id = ws.watching;
@@ -101,11 +110,11 @@ function unwatch(ws) {
 function endLive(uid, ws) {
   if (lives.get(uid)?.ws !== ws) return;
   lives.delete(uid);
-  for (const w of watchers.get(uid) ?? []) w.send('{"t":"offline"}');
+  for (const w of watchers.get(uid) ?? []) post(w, '{"t":"offline"}');
   notifyFriends(uid);
 }
 function dropWatchersBetween(a, b) {
-  for (const [s, v] of [[a, b], [b, a]]) for (const w of [...(watchers.get(s) ?? [])]) if (w.user === v) { unwatch(w); w.send('{"t":"offline"}'); }
+  for (const [s, v] of [[a, b], [b, a]]) for (const w of [...(watchers.get(s) ?? [])]) if (w.user === v) { unwatch(w); post(w, '{"t":"offline"}'); }
 }
 
 // ---------- http ----------
@@ -167,7 +176,7 @@ const MAGIC = { vrm: 'glTF', live2d: 'PK\x03\x04' };
 async function route(req, res, url, ip) {
   const p = url.pathname;
   const m = req.method;
-  if (m === 'OPTIONS') return send(res, 204);
+  if (m === 'OPTIONS') return send(res, 204, undefined, { 'Access-Control-Max-Age': '7200' });
   if (p === '/health') return send(res, 200, { ok: true, live2d });
 
   if (m === 'POST' && (p === '/api/register' || p === '/api/login')) {
@@ -181,6 +190,7 @@ async function route(req, res, url, ip) {
       const hashed = await hashPass(pass);
       for (let i = 0; i < 50; i++) {
         const disc = crypto.randomInt(1, 10000);
+        if (sameTag(name, disc).length) continue;
         try {
           const id = Number(q('INSERT INTO users(name, disc, pass, created) VALUES(?,?,?,?)').run(name, disc, hashed, Date.now()).lastInsertRowid);
           return send(res, 200, { token: newSession(id), user: pub({ id, name, disc }) });
@@ -188,8 +198,7 @@ async function route(req, res, url, ip) {
       }
       fail(409, 'Этот ник занят, выберите другой');
     }
-    const t = String(b.tag ?? '').trim().match(/^(.+)#(\d{1,4})$/);
-    const u = t && q('SELECT * FROM users WHERE name = ? COLLATE NOCASE AND disc = ?').get(t[1], +t[2]);
+    const u = userByTag(b.tag);
     if (!(await checkPass(pass, u?.pass)) || !u) fail(401, 'Неверный тег или пароль');
     return send(res, 200, { token: newSession(u.id), user: pub(u) });
   }
@@ -213,8 +222,7 @@ async function route(req, res, url, ip) {
   }
   if (m === 'POST' && p === '/api/friends') {
     if (limited(ip + ' friends', 60)) fail(429, 'Слишком много запросов, подождите');
-    const t = String((await readJson(req)).tag ?? '').trim().match(/^(.+)#(\d{1,4})$/);
-    const u = t && q('SELECT * FROM users WHERE name = ? COLLATE NOCASE AND disc = ?').get(t[1], +t[2]);
+    const u = userByTag((await readJson(req)).tag);
     if (!u) fail(404, 'Пользователь с таким тегом не найден');
     if (u.id === me.id) fail(400, 'Это ваш собственный тег');
     if (areFriends(me.id, u.id)) return send(res, 200, { status: 'friend' });
@@ -295,14 +303,14 @@ async function route(req, res, url, ip) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
   // The proxy (Traefik) appends the address it saw; anything before it was sent by the client and can be forged.
   const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress).split(',').at(-1).trim();
-  try { await route(req, res, url, ip); }
+  try { await route(req, res, new URL(req.url, 'http://x'), ip); }
   catch (e) {
-    if (!(e instanceof HttpError)) console.error(e);
+    const known = e instanceof HttpError; // other errors have text codes ('ECONNRESET' when an upload is cut), not an HTTP status
+    if (!known) console.error(e);
     // An unread request body would otherwise be taken for the next request on this connection.
-    if (!res.headersSent) send(res, e.code ?? 500, { error: e instanceof HttpError ? e.message : 'Ошибка сервера' }, req.complete ? {} : { Connection: 'close' });
+    if (!res.headersSent) send(res, known ? e.code : 500, { error: known ? e.message : 'Ошибка сервера' }, req.complete ? {} : { Connection: 'close' });
     else res.destroy();
   }
 });
@@ -313,7 +321,7 @@ server.requestTimeout = 60 * 60_000;
 // Text = JSON control, binary = tracking frames relayed untouched to watchers.
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
 server.on('upgrade', (req, sock, head) => {
-  if (new URL(req.url, 'http://x').pathname !== '/ws') return sock.destroy();
+  if (req.url.split('?')[0] !== '/ws') return sock.destroy();
   wss.handleUpgrade(req, sock, head, (ws) => wss.emit('connection', ws));
 });
 
@@ -321,14 +329,14 @@ wss.on('connection', (ws) => {
   ws.user = null; ws.watching = null; ws.alive = true;
   ws.on('pong', () => { ws.alive = true; });
   ws.on('error', () => ws.terminate()); // oversized or malformed frames: drop this client, never the server
-  const authTimer = setTimeout(() => ws.user || ws.close(4001, 'auth'), 5000);
+  const authTimer = setTimeout(() => ws.user || ws.close(4000, 'auth timeout'), 5000); // 4001 would log the user out
 
-  ws.on('message', (data, isBinary) => {
+  const handle = (data, isBinary) => {
     const uid = ws.user;
     if (isBinary) {
       if (uid == null || lives.get(uid)?.ws !== ws) return;
-      // Slow viewers skip frames instead of buffering latency.
-      for (const w of watchers.get(uid) ?? []) if (w.bufferedAmount < 65536) w.send(data, { binary: true });
+      // Slow viewers skip frames instead of buffering latency: 16 KB is about half a second at 60 FPS.
+      for (const w of watchers.get(uid) ?? []) if (w.bufferedAmount < 16384) w.send(data, { binary: true });
       return;
     }
     let msg; try { msg = JSON.parse(data); } catch { return; }
@@ -348,12 +356,12 @@ wss.on('connection', (ws) => {
     switch (msg.t) {
       case 'live': {
         const model = q('SELECT kind FROM models WHERE owner = ? AND hash = ?').get(uid, String(msg.model));
-        if (!model) return ws.send('{"t":"error","msg":"Модель не загружена на сервер"}');
+        if (!model) return post(ws, '{"t":"error","msg":"Модель не загружена на сервер"}');
         const prev = lives.get(uid);
         if (prev && prev.ws !== ws) prev.ws.close(4002, 'replaced');
         lives.set(uid, { ws, model: String(msg.model), kind: model.kind, schema: null });
         const live = JSON.stringify({ t: 'live', id: uid, model: String(msg.model), kind: model.kind });
-        for (const w of watchers.get(uid) ?? []) w.send(live);
+        for (const w of watchers.get(uid) ?? []) post(w, live);
         notifyFriends(uid); sendViewers(uid);
         return;
       }
@@ -361,33 +369,36 @@ wss.on('connection', (ws) => {
         const l = lives.get(uid);
         if (l?.ws !== ws) return;
         l.schema = JSON.stringify({ t: 'schema', bones: msg.bones ?? [], blends: msg.blends ?? [], params: msg.params ?? [], v: msg.v | 0, meta: msg.meta ?? null });
-        for (const w of watchers.get(uid) ?? []) w.send(l.schema);
+        for (const w of watchers.get(uid) ?? []) post(w, l.schema);
         return;
       }
       case 'view': {
         const n = (x, lo, hi, d) => (Number.isFinite(+x) ? Math.min(hi, Math.max(lo, +x)) : d);
         const v = JSON.stringify({ t: 'view', cx: n(msg.cx, -1, 1, 0), cy: n(msg.cy, -0.5, 1.5, 0.5), h: n(msg.h, 0.1, 2, 1.1) });
         views.set(uid, v);
-        for (const w of watchers.get(uid) ?? []) w.send(v);
+        for (const w of watchers.get(uid) ?? []) post(w, v);
         return;
       }
       case 'stop': return endLive(uid, ws);
       case 'watch': {
         const id = +msg.id;
-        if (!areFriends(uid, id)) return ws.send('{"t":"error","msg":"Вы не друзья"}');
+        if (!areFriends(uid, id)) return post(ws, '{"t":"error","msg":"Вы не друзья"}');
         unwatch(ws);
         if (!watchers.has(id)) watchers.set(id, new Set());
         watchers.get(id).add(ws);
         ws.watching = id;
         const l = lives.get(id);
-        ws.send(l ? JSON.stringify({ t: 'live', id, model: l.model, kind: l.kind }) : '{"t":"offline"}');
-        if (l?.schema) ws.send(l.schema);
-        if (views.has(id)) ws.send(views.get(id));
+        post(ws, l ? JSON.stringify({ t: 'live', id, model: l.model, kind: l.kind }) : '{"t":"offline"}');
+        if (l?.schema) post(ws, l.schema);
+        if (views.has(id)) post(ws, views.get(id));
         sendViewers(id);
         return;
       }
       case 'unwatch': return unwatch(ws);
     }
+  };
+  ws.on('message', (data, isBinary) => {
+    try { handle(data, isBinary); } catch (e) { console.error(e); ws.terminate(); }
   });
 
   ws.on('close', () => {

@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 
 const EOCD = 0x06054b50, CEN = 0x02014b50, LOC = 0x04034b50, DESC = 0x08074b50;
+const MAX_JSON = 4 * 1024 * 1024; // real model3.json files are a few KB; a crafted one must not fill the memory
 
 /** Central directory entries of a zip, or null when it is not a plain (non-zip64) archive. */
 function entries(buf) {
@@ -37,8 +38,9 @@ function record(buf, en) {
 }
 
 function content(buf, en) {
+  if (en.size > MAX_JSON) throw new Error('model3.json too big');
   const r = record(buf, en), data = r.subarray(30 + r.readUInt16LE(26) + r.readUInt16LE(28), 30 + r.readUInt16LE(26) + r.readUInt16LE(28) + en.size);
-  return en.method === 8 ? zlib.inflateRawSync(data) : data;
+  return en.method === 8 ? zlib.inflateRawSync(data, { maxOutputLength: MAX_JSON }) : data;
 }
 
 /** Every string under FileReferences, as the renderer swaps them (any key, any depth). */
@@ -67,6 +69,7 @@ export function trimLive2d(buf) {
     c.writeUInt32LE(offset, 42);
     parts.push(r); cen.push(c);
     offset += r.length;
+    if (offset > buf.length) throw new Error('overlapping entries'); // many entries on the same bytes: 5 MB would become 300
   }
   const cd = Buffer.concat(cen), end = Buffer.alloc(22);
   end.writeUInt32LE(EOCD, 0);

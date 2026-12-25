@@ -2,48 +2,110 @@
 // It lives off the main thread on purpose: worker timers are not throttled when the window is
 // hidden or minimised to the tray, so tracking keeps running. Built as a classic script by
 // scripts/facelink-assets.mjs because MediaPipe loads its WASM loader with importScripts().
+// The page starts it twice: a detection blocks its thread for 10-70 ms, so the one named «detector» looks at the
+// pictures, and the other moves the avatar on an even timer.
 import { FaceLandmarker, FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { Hands, restPose, HAND_BONES, syntheticHand } from './hands.js';
 import { Motion, settings, buttons } from './motion.js';
 
+// The detector's state:
 let tracker = null,
   files = null,
   handTracker = null,
   handInit = null,
-  hands = new Hands(),
   face = null,
   delegate = '',
-  previous = 0;
+  previous = 0,
+  out = null, // port to the other worker
+  fails = 0,
+  failedAt = 0,
+  epoch = 0;
+// The other worker's state:
 let phase = 'off', // 'off' | 'camera' | 'demo'
   motion = new Motion(),
+  hands = new Hands(),
   start = 0,
   lastUI = 0,
   lastSent = 0,
   count = 0,
   ended = 0,
-  loop = null;
+  loop = null,
+  every = 31; // ms between output frames
 
-// Hand bones ride along only while hand tracking is on; when on, the list never changes length.
+// Hand bones ride along once hand tracking was on, so that raised hands go down when it is switched off;
+// the list never changes length.
 const withBones = (f, now, live) => {
-  if (motion.options.hands) {
+  if (motion.options.hands || hands.last) {
     const rest = restPose(motion.options.arms);
     f.bones = live ? hands.tick(now, motion.options) : HAND_BONES.map((n) => [n, rest[n]]);
   }
   return f;
 };
+function pace(o = {}) {
+  const ms = o.rate === 60 || o.toVsf ? 16 : 31; // Chromium fires timers of 32 ms and more unevenly, 31 or 47 ms apart
+  if (loop && ms === every) return;
+  every = ms;
+  clearInterval(loop);
+  loop = phase === 'off' ? null : setInterval(tick, every);
+}
 const neutral = (now) => {
   const z = new Motion();
   z.options = motion.options;
   return withBones(z.tick(now), now, false);
 };
 function ensureHands() {
-  if (handTracker || handInit || !files) return;
+  if (handTracker || handInit) return;
   const base = location.origin + '/facelink';
-  const make = (d) => HandLandmarker.createFromOptions(files, {
+  const run = epoch, make = (d) => HandLandmarker.createFromOptions(files, {
+    canvas: glCanvas(),
     baseOptions: { modelAssetPath: base + '/hand_landmarker.task', delegate: d },
     runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
   });
-  handInit = make('GPU').catch(() => make('CPU')).then((t) => { handTracker = t; }, (e) => { handInit = null; postMessage({ error: 'Трекер рук не запустился: ' + e }); });
+  handInit = (fails > 1 || delegate === 'CPU' ? make('CPU') : make('GPU').catch(() => make('CPU'))).then((t) => { if (run === epoch) handTracker = t; else t.close(); }, (e) => { handInit = null; postMessage({ error: 'Трекер рук не запустился: ' + e }); });
+}
+
+// MediaPipe draws on this canvas; a lost WebGL context (driver reset, sleep, other GPU) never comes back by itself.
+function glCanvas() {
+  const canvas = new OffscreenCanvas(1, 1), run = epoch;
+  canvas.addEventListener('webglcontextlost', () => { if (run === epoch) recover('видеокарта перезапустилась. Включите камеру ещё раз. Если повторяется, обновите драйвер видеокарты.'); });
+  return canvas;
+}
+// GPU (WebGL2 in the worker) is several times faster per face; CPU is the fallback and the choice after a second failure.
+async function createTracker() {
+  const base = location.origin + '/facelink', run = epoch;
+  let made;
+  files = await FilesetResolver.forVisionTasks(base);
+  const make = (d) => FaceLandmarker.createFromOptions(files, {
+    canvas: glCanvas(),
+    baseOptions: { modelAssetPath: base + '/face_landmarker.task', delegate: d },
+    runningMode: 'VIDEO',
+    numFaces: 1,
+    minFaceDetectionConfidence: 0.55,
+    minTrackingConfidence: 0.5,
+    outputFaceBlendshapes: true,
+    outputFacialTransformationMatrixes: true,
+  });
+  try {
+    // Without a graphics driver the "GPU" is emulated and slower than the CPU path.
+    if (fails > 1 || !new OffscreenCanvas(1, 1).getContext('webgl2', { failIfMajorPerformanceCaveat: true })) throw 0;
+    made = await make('GPU');
+    delegate = 'GPU';
+  } catch { made = await make('CPU'); delegate = 'CPU'; }
+  if (run === epoch) tracker = made; else made.close(); // the context was lost again meanwhile: a newer attempt runs
+}
+/** A tracker that broke while running is built anew; calibration and settings stay. The third failure within a minute is shown. */
+async function recover(e) {
+  const now = performance.now(), old = [tracker, handTracker];
+  fails = now - failedAt > 60000 ? 1 : fails + 1;
+  failedAt = now;
+  epoch++;
+  tracker = handTracker = handInit = null;
+  if (fails > 2) return postMessage({ error: String(e) });
+  for (const t of old) try { t?.close(); } catch {}
+  try {
+    await createTracker();
+    postMessage({ delegate });
+  } catch (err) { postMessage({ error: String(err) }); }
 }
 
 function stop() {
@@ -65,8 +127,7 @@ function begin(kind, options) {
   lastUI = 0;
   ended = 0;
   if (kind === 'camera') motion.calibrate();
-  if (motion.options.hands) ensureHands();
-  loop = setInterval(tick, 20);
+  pace(options);
 }
 
 // Same output rules as Face Link's bridge: stream while tracking (or briefly after losing the face),
@@ -144,19 +205,21 @@ function tick() {
         blink: Math.max(b.EyeBlinkLeft, b.EyeBlinkRight),
         hands: motion.options.hands ? hands.count / 2 : 0,
         voice: f.voice,
+        mic: f.mic,
       },
     });
   }
 }
 
-function detect(image) {
+function detect(image, withHands) {
   const t0 = performance.now();
   try {
     previous = Math.max(previous + 1, performance.now());
+    const aspect = (image.displayWidth || image.width) / (image.displayHeight || image.height);
     const r = tracker.detectForVideo(image, previous),
       mat = r.facialTransformationMatrixes?.[0]?.data;
     if (mat && r.faceBlendshapes?.length) {
-      // Euler angles in YXZ order; only scalar weights and head angles leave this function.
+      // Euler angles in YXZ order; only scalar weights, head angles and hand points leave this function.
       const frame = {
         pitch: Math.asin(-Math.min(1, Math.max(-1, mat[9]))),
         yaw: Math.atan2(mat[8], mat[10]),
@@ -164,15 +227,12 @@ function detect(image) {
       };
       for (const { categoryName: k, score } of r.faceBlendshapes[0].categories)
         if (k !== '_neutral') frame[k[0].toUpperCase() + k.slice(1)] = score;
-      if (phase === 'camera') motion.input(frame, performance.now());
+      out.postMessage({ frame });
       const fl = r.faceLandmarks?.[0];
-      if (fl?.[234] && fl[454]) {
-        const ar = (image.displayWidth || image.width) / (image.displayHeight || image.height);
-        face = { x: (fl[234].x + fl[454].x) / 2, y: (fl[234].y + fl[454].y) / 2, width: Math.hypot((fl[454].x - fl[234].x) * ar, fl[454].y - fl[234].y) };
-      }
+      if (fl?.[234] && fl[454]) face = { x: (fl[234].x + fl[454].x) / 2, y: (fl[234].y + fl[454].y) / 2, width: Math.hypot((fl[454].x - fl[234].x) * aspect, fl[454].y - fl[234].y) };
     }
-    if (phase === 'camera' && motion.options.hands && handTracker) {
-      const ar = (image.displayWidth || image.width) / (image.displayHeight || image.height);
+    if (withHands) ensureHands();
+    if (withHands && handTracker) {
       const hr = handTracker.detectForVideo(image, previous);
       // MediaPipe labels hands as if the picture were mirrored; ours is the raw camera, so swap.
       const list = (hr.landmarks || []).map((lm, i) => ({ side: hr.handedness?.[i]?.[0]?.categoryName === 'Left' ? 'Right' : 'Left', image: lm, world: hr.worldLandmarks[i] }));
@@ -181,44 +241,44 @@ function detect(image) {
         list.sort((a, b) => b.image[0].x - a.image[0].x);
         list[0].side = 'Left'; list[1].side = 'Right';
       }
-      hands.input(list, face, ar, performance.now());
+      out.postMessage({ hands: list, face, aspect });
     }
-    postMessage({ done: true, found: !!mat, ms: performance.now() - t0 });
+    postMessage({ done: true, ms: performance.now() - t0 });
   } catch (e) {
-    postMessage({ error: String(e) });
+    recover(e);
+    postMessage({ done: true, ms: 0 });
   } finally {
     image.close();
   }
 }
 
-self.onmessage = async ({ data: m }) => {
+async function detector({ data: m }) {
   try {
     if (m.t === 'init') {
-      if (!tracker) {
-        const base = location.origin + '/facelink';
-        files = await FilesetResolver.forVisionTasks(base);
-        // GPU (WebGL2 in the worker) is several times faster per face; CPU stays as the fallback.
-        const make = (d) => FaceLandmarker.createFromOptions(files, {
-          baseOptions: { modelAssetPath: base + '/face_landmarker.task', delegate: d },
-          runningMode: 'VIDEO',
-          numFaces: 1,
-          minFaceDetectionConfidence: 0.55,
-          minTrackingConfidence: 0.5,
-          outputFaceBlendshapes: true,
-          outputFacialTransformationMatrixes: true,
-        });
-        try { tracker = await make('GPU'); delegate = 'GPU'; } catch { tracker = await make('CPU'); delegate = 'CPU'; }
-      }
-      postMessage({ ready: true, poses: buttons, delegate });
-      return;
+      out = m.port;
+      await createTracker();
+      return postMessage({ ready: true, poses: buttons, delegate });
     }
-    if (m.t === 'image') return tracker ? detect(m.image) : m.image.close();
+    if (tracker) return detect(m.image, m.hands);
+    m.image.close();
+    postMessage({ done: true, ms: 0 }); // restarting: the page waits for an answer to every frame
+  } catch (e) {
+    postMessage({ error: String(e) });
+  }
+}
+function detected({ data: d }) {
+  if (d.frame) motion.input(d.frame, performance.now());
+  else hands.input(d.hands, d.face, d.aspect, performance.now());
+}
+function mover({ data: m }) {
+  try {
+    if (m.t === 'detector') { m.port.onmessage = detected; return; }
     if (m.t === 'start') return begin('camera', m.options);
     if (m.t === 'demo') return begin('demo', m.options);
     if (m.t === 'stop') return stop();
     // Microphone levels come straight from the audio thread, so they keep flowing while the window is hidden.
-    if (m.t === 'voice') { m.port.onmessage = (e) => motion.voice(e.data, performance.now()); return; }
-    if (m.t === 'settings') { motion.options = settings(m.options || {}); if (motion.options.hands && phase !== 'off') ensureHands(); }
+    if (m.t === 'voice') { motion.forgetVoice(); m.port.onmessage = (e) => motion.voice(e.data, performance.now()); return; }
+    if (m.t === 'settings') { motion.options = settings(m.options || {}); pace(m.options); }
     if (phase !== 'camera') return;
     if (m.t === 'calibrate') motion.calibrate();
     if (m.t === 'learn') motion.learn(performance.now());
@@ -226,4 +286,5 @@ self.onmessage = async ({ data: m }) => {
   } catch (e) {
     postMessage({ error: String(e) });
   }
-};
+}
+self.onmessage = self.name === 'detector' ? detector : mover;

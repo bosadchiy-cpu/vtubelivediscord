@@ -19,10 +19,8 @@ const PRESET = { a: 'aa', i: 'ih', u: 'ou', e: 'ee', o: 'oh', joy: 'happy', sorr
 // One source per target expression: several writers would overwrite each other every frame.
 const ARKIT_FALLBACK = { JawOpen: ['aa'], EyeBlinkLeft: ['blinkLeft'], EyeBlinkRight: ['blinkRight'], MouthFunnel: ['ou'], JoyFull: ['happy'], AngryFull: ['angry'], SorrowFull: ['sad'], FunFull: ['relaxed'], SurprisedFull: ['surprised', 'Surprised'] };
 
-export async function createVrm(canvas, bytes) {
+export async function createVrm(canvas, bytes, maxTexture) {
   const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'low-power' });
-  // 2x supersampling on top of MSAA (~16 samples per pixel): thin lines like the mouth stay smooth.
-  renderer.setPixelRatio(Math.min(devicePixelRatio * 2, 3));
   renderer.setClearColor(0x000000, 0);
   const scene = new THREE.Scene();
   const light = new THREE.DirectionalLight(0xffffff, Math.PI);
@@ -36,6 +34,13 @@ export async function createVrm(canvas, bytes) {
   const gltf = await loader.parseAsync(bytes, '').catch(fail);
   const vrm = gltf.userData.vrm;
   if (!vrm) fail(new Error('Файл не содержит VRM-модель'));
+  for (const s of new Set((await gltf.parser.getDependencies('texture')).map((t) => t?.source))) {
+    const i = s?.data, k = maxTexture / Math.max(i?.width, i?.height);
+    if (k < 1) {
+      s.data = await createImageBitmap(i, { resizeWidth: Math.round(i.width * k), resizeHeight: Math.round(i.height * k), resizeQuality: 'high', premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      i.close();
+    }
+  }
   // Anisotropic filtering keeps texture-drawn lines (mouth, lashes) crisp at an angle.
   const aniso = renderer.capabilities.getMaxAnisotropy();
   vrm.scene.traverse((o) => [o.material].flat().forEach((m) => m && Object.values(m).forEach((t) => { if (t?.isTexture) t.anisotropy = aniso; })));
@@ -86,11 +91,16 @@ export async function createVrm(canvas, bytes) {
   }
 
   let bones = [], blends = [], ver = -1, hips = null;
-  let view = DEFAULT_VIEW, size = [1, 1];
-  function layout() {
+  let view = DEFAULT_VIEW, size = [1, 1], dpr = 0;
+  // 2x supersampling on top of MSAA (~16 samples per pixel): thin lines like the mouth stay smooth.
+  // At most 8 million pixels, or a big window would overload a weak graphics card.
+  function fit() {
     const [w, h] = size;
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
+    dpr = devicePixelRatio;
+    renderer.setDrawingBufferSize(w, h, Math.min(dpr * 2, 3, Math.sqrt(8e6 / (w * h))));
+  }
+  function layout() {
+    camera.aspect = size[0] / size[1];
     const target = new THREE.Vector3(center.x + view.cx * height, box.min.y + view.cy * height, center.z);
     const dist = (height * view.h) / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
     camera.position.set(target.x, target.y, target.z + dist);
@@ -133,6 +143,7 @@ export async function createVrm(canvas, bytes) {
       for (const b of blends) b.target = d.getUint8(o++) / 255;
     },
     render(dt) {
+      if (devicePixelRatio !== dpr) fit(); // moved to a screen with another scale
       // Exponential smoothing hides network jitter at any render rate.
       const a = 1 - Math.exp(-dt * 25);
       for (const b of bones) if (b.node) b.node.quaternion.slerp(b.target, a);
@@ -148,7 +159,7 @@ export async function createVrm(canvas, bytes) {
       vrm.update(dt);
       renderer.render(scene, camera);
     },
-    resize(w, h) { size = [w, h]; layout(); },
+    resize(w, h) { size = [w, h]; fit(); layout(); },
     setView(v) { view = { ...DEFAULT_VIEW, ...v }; layout(); },
     dispose() {
       VRMUtils.deepDispose(vrm.scene);

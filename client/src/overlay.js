@@ -1,9 +1,9 @@
 // Transparent always-on-top window that shows a friend's avatar live.
-import { getCurrentWindow, cursorPosition, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
-import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow, availableMonitors, cursorPosition, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
+import { listen, emitTo } from '@tauri-apps/api/event';
 import { isTauri, invoke } from '@tauri-apps/api/core';
 import { connect, getModel } from './api.js';
-import { createRenderer, DEFAULT_VIEW, clampView } from './render/index.js';
+import { createRenderer, DEFAULT_VIEW, clampView, pacer, retries, onScreen, LOST } from './render/index.js';
 
 // Outside Tauri (plain browser preview) the window controls are skipped.
 const win = isTauri() ? getCurrentWindow() : null;
@@ -11,7 +11,9 @@ const q = new URLSearchParams(location.search);
 let streamer = { id: +q.get('id'), name: q.get('name') };
 const stage = document.getElementById('stage');
 const msg = document.getElementById('msg');
-const show = (t) => { msg.textContent = t; };
+// Connection and model report separately; without a connection the model's state does not matter.
+const said = { link: '', model: '' };
+const show = (t, what = 'link') => { said[what] = t; msg.textContent = said.link || said.model; };
 
 // ---------- lock / move / scale ----------
 const BASE_W = 360; // logical width shown as 100%
@@ -117,27 +119,42 @@ if (win) {
   listen('overlay-toggle-lock', () => setLocked(mode !== 'locked'));
   listen('overlay-toggle-top', () => setOnTop(!onTop));
   listen('overlay-watch', (e) => {
+    win.unminimize();
     streamer = e.payload;
+    history.replaceState(null, '', `?id=${streamer.id}&name=${encodeURIComponent(streamer.name)}`); // for a reload
     streamerView = null;
     loadMyView();
     applyView();
     ws.send({ t: 'watch', id: streamer.id });
-  });
+  }).then(() => emitTo('main', 'overlay-ready', streamer.id));
 
   let saveTimer;
   const refreshGeom = async () => {
     const [p, s] = await Promise.all([win.outerPosition(), win.outerSize()]);
+    if (p.x <= -32000) return; // minimized: not a place
     geom = { x: p.x, y: p.y, w: s.width, h: s.height };
     updatePct();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       const k = devicePixelRatio;
-      localStorage.overlayGeom = JSON.stringify({ x: geom.x / k, y: geom.y / k, w: geom.w / k, h: geom.h / k });
+      localStorage.overlayGeom = JSON.stringify({ x: geom.x / k, y: geom.y / k, w: geom.w / k, h: geom.h / k, rect: geom });
     }, 400);
   };
-  refreshGeom();
-  win.onMoved(refreshGeom);
-  win.onResized(refreshGeom);
+  // main.js opens the window only near its last place: logical pixels are ambiguous with several monitors.
+  const restore = async () => {
+    const g = JSON.parse(localStorage.overlayGeom ?? 'null'), px = (v) => Math.round(v * devicePixelRatio);
+    const r = g?.rect ?? (g && { x: px(g.x), y: px(g.y), w: px(g.w), h: px(g.h) }); // no rect: saved by 1.5.0
+    if (!r || !onScreen(r, await availableMonitors())) return;
+    const at = new PhysicalPosition(r.x, r.y);
+    await win.setPosition(at);
+    await win.setSize(new PhysicalSize(r.w, r.h));
+    await win.setPosition(at); // again: a monitor with another scale resizes and shifts the window
+  };
+  restore().finally(() => {
+    refreshGeom();
+    win.onMoved(refreshGeom);
+    win.onResized(refreshGeom);
+  });
 
   // A click-through window gets no mouse events, so hover is detected by polling the cursor
   // (one cheap IPC call per 100 ms). Only the toolbar itself stops being click-through.
@@ -158,32 +175,45 @@ if (win) {
 }
 
 // ---------- stream ----------
-let renderer = null, model = null, schema = null, lastFrame = 0, loadRev = 0;
+let renderer = null, model = null, schema = null, lastFrame = 0, loadRev = 0, pause = null;
 
 // rev, not the hash: A -> B -> A quickly must not leave two canvases or an orphan renderer.
-async function load(hash, kind) {
+async function load(hash, kind, again = false) {
+  if (!again) pause = retries();
   model = hash;
   const rev = ++loadRev;
-  renderer?.dispose();
-  renderer = null;
-  stage.replaceChildren(); // fresh canvas: WebGL contexts of different libraries can't share one
-  show('Загрузка модели…');
+  const clear = () => {
+    renderer?.dispose();
+    renderer = null;
+    stage.replaceChildren(); // fresh canvas: WebGL contexts of different libraries can't share one
+  };
+  const failed = (text) => {
+    if (rev !== loadRev) return;
+    clear();
+    model = null; // the next 'live' message starts over
+    const wait = pause();
+    if (wait) setTimeout(() => rev === loadRev && load(hash, kind, true), wait * 1000);
+    $('retry').hidden = !!wait;
+    $('retry').onclick = () => load(hash, kind);
+    show(`Не удалось показать модель: ${text}\n` + (wait ? `Ещё попытка через ${wait} с` : 'Наведите мышь и нажмите «Повторить»'), 'model');
+  };
+  clear();
+  $('retry').hidden = true;
+  show('Загрузка модели…', 'model');
   try {
-    const bytes = await getModel(hash, (p) => show(`Загрузка модели… ${Math.round(p * 100)}%`));
+    const bytes = await getModel(hash, (p) => rev === loadRev && show(`Загрузка модели… ${Math.round(p * 100)}%`, 'model'));
     if (rev !== loadRev) return;
     const canvas = document.createElement('canvas');
     stage.replaceChildren(canvas);
-    const r = await createRenderer(kind, canvas, bytes);
+    const r = await createRenderer(kind, canvas, bytes, () => failed(LOST));
     if (rev !== loadRev) return r.dispose();
     renderer = r;
     renderer.resize(innerWidth, innerHeight);
     renderer.setView(effView());
     if (schema) renderer.setSchema(schema);
-    show('');
+    show('', 'model');
   } catch (e) {
-    if (rev !== loadRev) return;
-    model = null;
-    show('Не удалось открыть модель: ' + e.message);
+    failed(e.message);
   }
 }
 
@@ -192,7 +222,8 @@ const ws = connect((m) => {
   switch (m.t) {
     case 'ready': ws.send({ t: 'watch', id: streamer.id }); show('Подключение…'); break;
     case 'live':
-      if (m.model !== model) { schema = null; load(m.model, m.kind); } else show('');
+      show('');
+      if (m.model !== model) { schema = null; load(m.model, m.kind); }
       break;
     case 'schema': schema = m; renderer?.setSchema(m); break;
     case 'view': streamerView = m; applyView(); break;
@@ -203,13 +234,15 @@ const ws = connect((m) => {
 });
 
 // ---------- render loop: capped fps, drops to 5 fps when the stream is idle ----------
-const fpsCap = +localStorage.fps || 30;
+// The streamer's rate, unless the viewer chose one in the main window's settings.
+let myFps = +localStorage.fps;
+addEventListener('storage', () => { myFps = +localStorage.fps; });
+const due = pacer();
 let last = performance.now();
 function loop(now) {
   requestAnimationFrame(loop);
   if (!renderer || document.hidden) return;
-  const interval = 1000 / (now - lastFrame > 3000 ? 5 : fpsCap);
-  if (now - last < interval - 2) return;
+  if (!due(now, now - lastFrame > 3000 ? 5 : myFps || Math.min(60, Math.max(30, +schema?.meta?.fps || 30)))) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
   renderer.render(dt);

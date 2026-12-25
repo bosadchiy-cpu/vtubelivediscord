@@ -1,6 +1,7 @@
 // End-to-end self-check: register, friend by tag, upload, go live, relay a frame, unfriend.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
@@ -24,6 +25,9 @@ const sock = (token) => new Promise((res) => {
   ws.next = async (pred) => { for (let i = 0; i < 100; i++) { const k = inbox.findIndex(pred); if (k >= 0) return inbox.splice(k, 1)[0]; await new Promise((r) => setTimeout(r, 20)); } throw new Error('timeout'); };
   ws.on('open', () => { ws.send(JSON.stringify({ t: 'auth', token })); ws.next((m) => m.t === 'ready').then(() => res(ws)); });
 });
+
+// A sign-in that is late, not wrong, must not log the user out (4001). Awaited at the end, it takes 5 s.
+const late = new Promise((r) => new WebSocket(base.replace('http', 'ws') + '/ws').on('close', r));
 
 const a = await reg('Alice'), b = await reg('Боб');
 assert.match(a.user.tag, /^Alice#\d{4}$/);
@@ -66,13 +70,32 @@ wc.send(JSON.stringify({ t: 'watch', id: a.user.id }));
 assert.equal((await wc.next((m) => m.t === 'view')).cy, 0.8, 'late viewer gets framing');
 wc.close();
 
+// A viewer that stopped reading is dropped, the others get everything.
+const stuck = await sock(b.token);
+stuck.send(JSON.stringify({ t: 'watch', id: a.user.id }));
+await stuck.next((m) => m.t === 'schema');
+const dropped = new Promise((r) => stuck.on('close', r));
+stuck.pause();
+for (let v = 2; v <= 150; v++) { wa.send(JSON.stringify({ t: 'schema', v, bones: ['x'.repeat(60_000)] })); await wb.next((m) => m.v === v); }
+stuck.resume();
+assert.equal(await dropped, 1006);
+
 // Unfriend cuts the stream and access.
 await api(b.token, 'DELETE', `/api/friends/${a.user.id}`);
 await wb.next((m) => m.t === 'offline');
 assert.equal((await api(b.token, 'GET', `/api/models/${hash}`)).status, 404);
 
-// Hostile clients cannot take the server down: null or number JSON, an oversized frame.
-for (const bad of ['null', '7', 'x'.repeat(70 * 1024)]) {
+// Broken paths and bodies cut in the middle (a closed app, a lost network) cannot either.
+const auth = `Authorization: Bearer ${a.token}\r\nContent-Length: 1000\r\n\r\n`;
+for (const bad of ['GET // HTTP/1.1\r\nHost: x\r\n\r\n', 'GET // HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+  'POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{', `PUT /api/models?kind=vrm HTTP/1.1\r\nHost: x\r\n${auth}glTF`]) {
+  const s = net.connect(server.address().port, '127.0.0.1', () => s.write(bad));
+  s.on('error', () => {});
+  await new Promise((r) => setTimeout(r, 100));
+  s.destroy();
+}
+// Hostile clients cannot take the server down: null or number JSON, an oversized frame, an object that is no string.
+for (const bad of ['null', '7', 'x'.repeat(70 * 1024), '{"t":"auth","token":{"toString":1}}']) {
   const ws = new WebSocket(base.replace('http', 'ws') + '/ws');
   ws.on('error', () => {});
   await new Promise((r) => ws.on('open', r));
@@ -81,6 +104,7 @@ for (const bad of ['null', '7', 'x'.repeat(70 * 1024)]) {
   ws.terminate();
 }
 assert.equal((await fetch(base + '/health')).status, 200, 'server survives malformed WebSocket input');
+assert.equal((await fetch(base + '/api/me', { method: 'OPTIONS' })).headers.get('access-control-max-age'), '7200');
 assert.equal((await api('', 'POST', '/api/login', { tag: 'Nobody#0001', password: 'password123' })).status, 401);
 assert.equal((await api(a.token, 'POST', '/api/friends', { tag: b.user.tag })).j.status, 'outgoing', 'unfriended: a new request');
 assert.equal((await api(b.token, 'POST', '/api/friends', { tag: a.user.tag })).j.status, 'friend');
@@ -88,7 +112,7 @@ assert.equal((await api(a.token, 'POST', '/api/friends', { tag: b.user.tag })).j
 
 // Live2D archives from old clients (whole folder, private photos) keep only the model's files.
 const zlib = await import('node:zlib');
-const { entries, trimStoredLive2d } = await import('./live2d.js');
+const { entries, trimLive2d, trimStoredLive2d } = await import('./live2d.js');
 const zip = (files) => {
   const loc = [], cen = []; let off = 0;
   for (const [name, text, deflate] of files) {
@@ -112,6 +136,16 @@ const got = Buffer.from((await api(a.token, 'GET', `/api/models/${l2.j.hash}`)).
 assert.deepEqual(entries(got).map((x) => x.name), want, 'upload keeps only the model files');
 assert.ok(got.includes(Buffer.from('PNGtexture')) && !got.includes(Buffer.from('my private photo')));
 assert.equal(l2.j.size, got.length);
+// Crafted archives cannot fill the server's memory: a huge model3.json, packed or not, and entries that share their bytes.
+const big = `{"FileReferences":[${'{},'.repeat(2_000_000)}{}]}`;
+assert.throws(() => trimLive2d(zip([['m.model3.json', big, true]])), { code: 'ERR_BUFFER_TOO_LARGE' });
+assert.throws(() => trimLive2d(zip([['m.model3.json', big, false]])), /too big/);
+const one = zip([['m.model3.json', model3, true], ['m.moc3', 'x'.repeat(10000), false], ['notes.json', '{}', false]]);
+const at = one.lastIndexOf('m.moc3') - 46, moc = one.subarray(at, at + 52), end = Buffer.from(one.subarray(-22));
+end.writeUInt16LE(5, 10);
+const shared = Buffer.concat([one.subarray(0, at), moc, moc, one.subarray(at, -22), end]);
+assert.equal(entries(shared).length, 5);
+assert.throws(() => trimLive2d(shared), /overlapping/);
 // Archives already stored before this version are trimmed in place, once.
 const { DatabaseSync } = await import('node:sqlite');
 const db2 = new DatabaseSync(path.join(process.env.DATA_DIR, 'db.sqlite'));
@@ -123,7 +157,18 @@ assert.deepEqual(trimStoredLive2d(db2, path.join(process.env.DATA_DIR, 'models')
 const stored = fs.readFileSync(path.join(process.env.DATA_DIR, 'models', old));
 assert.deepEqual(entries(stored).map((x) => x.name), want);
 assert.equal(db2.prepare('SELECT size FROM models WHERE hash = ?').get(old).size, stored.length);
+
+// Tags ignore the case in any alphabet; accounts that already differ only by case are found by the exact tag only.
+const login = async (tag) => { const r = await api('', 'POST', '/api/login', { tag, password: 'password123' }); return r.j.user?.id ?? r.status; };
+const mika = (await reg('Мика')).user, num = mika.tag.slice(-5);
+assert.equal(await login('мИКА' + num), mika.id);
+assert.equal((await api(a.token, 'POST', '/api/friends', { tag: 'мика' + num })).j.status, 'outgoing');
+const twin = Number(db2.prepare("INSERT INTO users(name, disc, pass, created) SELECT 'мика', disc, pass, 0 FROM users WHERE id = ?").run(mika.id).lastInsertRowid);
+assert.deepEqual([await login('Мика' + num), await login('мика' + num), await login('МИКА' + num)], [mika.id, twin, 401]);
+db2.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9999) INSERT INTO users(name, disc, pass, created) SELECT 'Жук', i, '', 0 FROM n");
+assert.match((await reg('жук')).error, /занят/, 'no new account that differs only by case');
 db2.close();
+assert.equal(await late, 4000);
 
 wa.close(); wb.close(); server.close();
 console.log('server ok');

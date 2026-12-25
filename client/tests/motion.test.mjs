@@ -385,8 +385,10 @@ test('voice mode opens the mouth on syllables, closes it in pauses and between s
   assert.ok(r.quiet < 0.02, 'room noise keeps the mouth shut ' + r.quiet.toFixed(2));
   assert.ok(r.open > 0.6, 'syllables open ' + r.open.toFixed(2));
   assert.ok(r.dip < 0.35, 'gaps between syllables close ' + r.dip.toFixed(2));
-  const quietMic = talk({ voice: true }, { db: -20 });
-  assert.ok(quietMic.open > 0.6 && quietMic.quiet < 0.02, 'a mic 20 dB quieter still works without setup');
+  for (const db of [-20, -50]) {
+    const quietMic = talk({ voice: true }, { db });
+    assert.ok(quietMic.open > 0.6 && quietMic.quiet < 0.02, `a mic ${-db} dB quieter still works without setup`);
+  }
   assert.ok(talk({ voice: false }).open < 0.05, 'off: the camera jaw decides, the mic is ignored');
 });
 test('voice mode still shows a wide-open silent mouth, and a dead mic gives the mouth back to the camera', () => {
@@ -405,4 +407,96 @@ test('voice mode still shows a wide-open silent mouth, and a dead mic gives the 
   assert.ok(camera > 0.3, 'speech-sized camera jaw opens the mouth');
   assert.equal(dead.voice, 0);
   assert.ok(Math.abs(dead.blends.JawOpen - camera) < 0.01, 'dead mic: same as camera mode');
+});
+
+// ---- the friend's silent mouth: calibration while talking, microphone states, slider direction ----
+const syllable = (t) => (t % 200 < 110 ? 0.16 : 0.05);
+const speak = (calJaw, opts = {}, db) => {
+  const m = new Motion();
+  m.options = settings({ mouth: 200, jaw: 0, ...opts });
+  m.calibrate();
+  let open = 0, o;
+  for (let t = 0; t < 12000; t += 20) {
+    if (db) m.voice(db(t), t);
+    if (t % 40 === 0) m.input({ ...rest, JawOpen: t < 2500 ? calJaw(t) : t < 4000 ? 0.05 : syllable(t) }, t);
+    o = m.tick(t);
+    if (t > 8000) open = Math.max(open, o.blends.JawOpen);
+  }
+  return { m, open, mic: o.mic };
+};
+test('talking or an open mouth during calibration does not silence the mouth; a quiet one stays as it was', () => {
+  for (const a of [0.1, 0.2, 0.27]) assert.ok(speak((t) => (t % 200 < 110 ? a : 0.04)).open > 0.5, 'talked at ' + a);
+  assert.ok(speak(() => 0.15).open > 0.5, 'mouth ajar');
+  const { m } = speak((t) => (t % 80 ? 0.04 : 0.05));
+  assert.ok(m.zero.JawOpen >= 0.04 && Math.abs(m.noise.JawOpen - 0.01) < 1e-9, 'quiet: median and noise');
+});
+test('looking down or covering the mouth never leaves it open at rest (threshold 0, gain 200)', () => {
+  const after = (jaw, seconds) => {
+    const m = new Motion();
+    m.options = settings({ mouth: 200, jaw: 0, smooth: 100 });
+    m.calibrate();
+    let o;
+    for (let t = 0; t < 8000 + seconds * 1000; t += 20) { if (t % 40 === 0) m.input({ ...rest, JawOpen: t > 5000 && t < 8000 ? 0 : jaw }, t); o = m.tick(t); }
+    return o.blends.JawOpen;
+  };
+  for (const jaw of [0.05, 0.08]) assert.ok(after(jaw, 0.5) < 0.01, 'closed mouth at ' + jaw);
+  assert.ok(after(0.15, 8) < 0.01, 'a face that rests high gets its neutral back');
+});
+test('voice mode: a muted microphone leaves the mouth to the camera, a shout is soon forgotten', () => {
+  const muted = speak(() => 0.04, { voice: true }, () => -120);
+  assert.ok(muted.open > 0.5 && muted.mic.live === false && muted.mic.db === -120);
+  const later = speak(() => 0.04, { voice: true }, (t) => (t < 1000 ? -30 : -120));
+  assert.ok(later.mic.live === false && later.open > 0.5, 'muted for 10 s');
+  const talking = (t) => (t % 200 < 110 ? -25 : -55);
+  const shout = speak(() => 0.04, { voice: true }, (t) => (t > 4000 && t < 5500 ? -8 : talking(t)));
+  assert.ok(shout.open > 0.5 && shout.mic.live, 'after a shout ' + shout.open.toFixed(2));
+  assert.equal(speak(() => 0.04).mic, null, 'voice mode off');
+});
+test('voice mode: typing after a phrase, a quiet room and another microphone', () => {
+  const m = new Motion();
+  m.options = settings({ voice: true });
+  const run = (from, to, db) => {
+    let open = 0, o;
+    for (let t = from; t < to; t += 20) { m.voice(db(t), t); m.input({ ...rest, JawOpen: 0.04 }, t); o = m.tick(t); open = Math.max(open, o.blends.JawOpen); }
+    return { open, mic: o.mic };
+  };
+  const speech = (loud) => (t) => (t % 200 < 110 ? loud : loud - 25);
+  run(0, 1000, () => -62);
+  assert.ok(run(1000, 3500, speech(-20)).open > 0.6);
+  assert.ok(run(4000, 12000, (t) => (t % 240 < 60 ? -42 : -62)).open < 0.25, 'keys are not speech');
+  assert.equal(run(12000, 24000, () => -98).mic.live, true, 'a silent room after noise suppression is not a muted microphone');
+  run(24000, 27000, speech(-20));
+  m.forgetVoice();
+  assert.ok(run(27000, 30000, speech(-42)).open > 0.6, 'a microphone 22 dB quieter works at once');
+});
+test('voice mode: more gain opens the mouth more, and the camera does not hold spoken lips shut', () => {
+  const run = (mouth) => {
+    const m = new Motion();
+    m.options = settings({ voice: true, mouth });
+    let jaw = 0, close = 1;
+    for (let t = 0; t < 6000; t += 20) {
+      m.voice(t < 2000 ? -55 : t % 200 < 110 ? -30 : -42, t);
+      m.input({ ...rest, MouthClose: 0.7 }, t);
+      const b = m.tick(t).blends;
+      if (t > 4000) { jaw += b.JawOpen; close = Math.min(close, b.MouthClose); }
+    }
+    return { jaw, close };
+  };
+  const [low, mid, high] = [60, 120, 200].map(run);
+  assert.ok(low.jaw < mid.jaw && mid.jaw < high.jaw, [low.jaw, mid.jaw, high.jaw].map((x) => x.toFixed(1)).join(' '));
+  assert.ok(high.close < 0.1, 'lips part ' + high.close.toFixed(2));
+});
+
+test('a slow tracker still moves the head on every tick, and a short gap does not drop the face', () => {
+  const m = new Motion();
+  m.options = settings({ smooth: 0, head: 100 });
+  const yaw = [];
+  for (let t = 0, next = 0, i = 0; t < 3000; t += 16) {
+    if (t >= next) { m.input({ ...rest, yaw: 0.0003 * t }, t); next += [80, 120][i++ % 2]; } // 10 FPS, uneven
+    if (t < 2990) yaw.push(m.tick(t).angles[1]);
+  }
+  const speed = yaw.slice(61).map((y, i) => (y - yaw[i + 60]) / (0.0003 * 16));
+  assert.ok(Math.min(...speed) > 0.5 && Math.max(...speed) < 1.6, Math.min(...speed).toFixed(2) + '..' + Math.max(...speed).toFixed(2));
+  assert.equal(m.tick(m.at + 450).ok, true);
+  assert.equal(m.tick(m.at + 501).ok, false);
 });

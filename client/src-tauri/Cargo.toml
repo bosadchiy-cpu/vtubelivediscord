@@ -1,6 +1,6 @@
 [package]
 name = "avatar-link"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 
 [build-dependencies]
@@ -14,13 +14,17 @@ tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rosc = "0.11"
-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+# native-roots: antivirus and company networks that inspect HTTPS put their own root into the Windows store.
+tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # tungstenite pulls rustls without a crypto backend; ring builds with plain MSVC (no cmake/nasm).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+# For what tauri does not offer: the webview's permission store and its dead processes. The versions tauri itself uses.
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [profile.release]
 lto = true

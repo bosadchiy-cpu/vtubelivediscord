@@ -8,102 +8,168 @@ export const session = {
   set user(v) { v ? (localStorage.user = JSON.stringify(v)) : localStorage.removeItem('user'); },
 };
 
-export async function api(method, path, body) {
-  let r;
+const OFFLINE = 'Сервер недоступен. Проверьте интернет, VPN, дату и время на компьютере'; // a wrong date breaks HTTPS
+
+// A new connection to the server sometimes hangs without an error (measured: 14 of 40; it stays hung for 21 s), and
+// fetch has no time limit of its own. `first` ms for the headers, then `stall` ms between two pieces of data.
+async function once(url, init, { first = 5000, stall = 12_000 } = {}, onProgress) {
+  const ctl = new AbortController();
+  let timer;
+  const limit = (ms) => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), ms); };
   try {
-    r = await fetch(session.server + path, {
-      method,
-      headers: { Authorization: `Bearer ${session.token}`, 'Content-Type': 'application/json' },
-      body: body && JSON.stringify(body),
-    });
-  } catch {
-    throw new Error('Сервер недоступен');
+    limit(first);
+    const r = await fetch(url, { ...init, signal: ctl.signal });
+    const total = +r.headers.get('content-length') || 0, reader = r.body.getReader(), parts = [];
+    let got = 0;
+    for (;;) {
+      limit(stall);
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      got += value.length;
+      if (total) onProgress?.(got / total);
+    }
+    if (total && got !== total) throw new Error('Файл скачан не полностью');
+    return { ok: r.ok, status: r.status, blob: new Blob(parts) };
+  } finally {
+    clearTimeout(timer);
   }
-  const j = await r.json().catch(() => ({}));
-  if (r.status === 401 && session.token && path !== '/api/login') window.dispatchEvent(new Event('logout'));
+}
+
+/** GET with retries. A 4xx is an answer, not a failure; a 5xx (server restarting) is returned only by the last try. */
+async function get(url, init, { tries = 5, ...limits } = {}, onProgress) {
+  for (let i = 1; ; i++) {
+    try {
+      const r = await once(url, init, limits, onProgress);
+      if (r.status < 500 || i >= tries) return r;
+    } catch {
+      if (i >= tries) throw new Error(OFFLINE);
+    }
+    onProgress?.(0); // shortcut: starts from zero, use Range requests if long downloads keep being cut
+    await new Promise((r) => setTimeout(r, 500 * i));
+  }
+}
+
+// What changes data is sent only once, so a connection that works is opened first; the browser then reuses it.
+const warmUp = (limits) => get(`${session.server}/health`, {}, limits);
+
+export async function api(method, path, body, limits) {
+  const { token } = session, url = session.server + path; // read now: logout() clears the token right after its call
+  const init = { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) };
+  let r, j = {};
+  if (method === 'GET') r = await get(url, init, limits);
+  else {
+    await warmUp(limits);
+    try { r = await once(url, init, { first: 30_000 }); } catch { throw new Error(OFFLINE); }
+  }
+  try { j = JSON.parse(await r.blob.text()); } catch {}
+  if (r.status === 401 && token && token === session.token && path !== '/api/login') window.dispatchEvent(new Event('logout'));
   if (!r.ok) throw new Error(j.error || `Ошибка ${r.status}`);
   return j;
 }
 
-// XHR because fetch has no upload progress.
-export function upload(path, body, onProgress) {
+// XHR because fetch has no upload progress. No limit on the total time: a large model over a slow uplink takes minutes.
+export async function upload(path, body, onProgress, { stall = 60_000, answer = 120_000, ...limits } = {}) {
+  await warmUp(limits);
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
+    let timer;
+    const limit = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { reject(new Error('Загрузка остановилась. Проверьте интернет и попробуйте ещё раз')); x.abort(); }, ms);
+    };
     x.open('PUT', session.server + path);
     x.setRequestHeader('Authorization', `Bearer ${session.token}`);
-    x.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total);
+    x.upload.onprogress = (e) => {
+      limit(e.loaded < e.total ? stall : answer); // all sent: the server still receives the tail and checks the file
+      if (e.lengthComputable) onProgress?.(e.loaded / e.total);
+    };
     x.onload = () => {
       let j = {}; try { j = JSON.parse(x.responseText); } catch {}
       x.status < 300 ? resolve(j) : reject(new Error(j.error || `Ошибка ${x.status}`));
     };
-    x.onerror = () => reject(new Error('Сервер недоступен'));
+    x.onerror = () => reject(new Error(OFFLINE));
+    x.onloadend = () => clearTimeout(timer);
+    limit(stall);
     x.send(body);
   });
 }
 
-/** Model bytes by content hash; cached forever since the hash pins the content. */
-export async function getModel(hash, onProgress) {
-  const url = `${session.server}/api/models/${hash}`;
-  const cache = await caches.open('models');
-  const hit = await cache.match(url);
-  if (hit) return hit.arrayBuffer();
-  const r = await fetch(url, { headers: { Authorization: `Bearer ${session.token}` } });
-  if (!r.ok) throw new Error('Модель недоступна');
-  const total = +r.headers.get('content-length') || 0;
-  const reader = r.body.getReader();
-  const parts = [];
-  let got = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    parts.push(value);
-    got += value.length;
-    if (total) onProgress?.(got / total);
-  }
-  const blob = new Blob(parts);
+const cached = (name, url) => caches.open(name).then((c) => c.match(url)).catch(() => null); // a broken cache = not cached
+/** Room is made first: keys() lists the oldest entry first, the newest 30 stay. */
+async function keep(name, url, blob) {
+  const cache = await caches.open(name);
+  for (const old of (await cache.keys()).slice(0, -29)) await cache.delete(old);
   await cache.put(url, new Response(blob));
-  return blob.arrayBuffer();
 }
 
-export async function thumbUrl(hash) {
-  const url = `${session.server}/api/models/${hash}/thumb`;
-  const cache = await caches.open('thumbs');
-  let r = await cache.match(url);
-  if (!r) {
-    r = await fetch(url, { headers: { Authorization: `Bearer ${session.token}` } });
-    if (!r.ok) return null;
-    await cache.put(url, r.clone());
-  }
-  return URL.createObjectURL(await r.blob());
+// no-store: two windows loading one file would wait for each other in the HTTP cache.
+const getFile = (url, limits, onProgress) => get(url, { headers: { Authorization: `Bearer ${session.token}` }, cache: 'no-store' }, limits, onProgress);
+const modelUrl = (hash) => `${session.server}/api/models/${hash}`;
+/** Keeps a model that was just uploaded from this PC, so showing it does not download it back. */
+export const keepModel = (hash, bytes) => keep('models', modelUrl(hash), new Blob([bytes]));
+
+/** Model bytes by content hash; cached since the hash pins the content. */
+export async function getModel(hash, onProgress, limits) {
+  const url = modelUrl(hash);
+  const hit = await cached('models', url);
+  if (hit) return hit.arrayBuffer();
+  const r = await getFile(url, limits, onProgress);
+  if (!r.ok) throw new Error('Модель недоступна');
+  await keep('models', url, r.blob).catch(() => {}); // a full disk must not hide a model that did arrive
+  return r.blob.arrayBuffer();
 }
 
-/** Auto-reconnecting control socket. */
-export function connect(onMessage) {
-  let ws, closed = false, delay = 500, timer = null;
+export async function thumbUrl(hash, limits) {
+  const url = `${modelUrl(hash)}/thumb`;
+  const hit = await cached('thumbs', url);
+  if (hit) return URL.createObjectURL(await hit.blob());
+  const r = await getFile(url, limits);
+  if (!r.ok) return null;
+  await keep('thumbs', url, r.blob).catch(() => {});
+  return URL.createObjectURL(r.blob);
+}
+
+/** Auto-reconnecting control socket. `ready` must stay within 5 s: servers before 1.6.0 answer a later sign-in with 4001, a logout. */
+export function connect(onMessage, { ready = 5000, ping = 15_000 } = {}) {
+  let ws, live, timer, delay = 500, beat = Date.now();
+  // Without the handlers: a dead link reports its close late or never.
+  const drop = () => { clearTimeout(timer); live = false; if (ws) { ws.onopen = ws.onmessage = ws.onclose = null; ws.close(); } };
   const open = () => {
-    if (closed) return; // closed (logout) while a reconnect was pending
-
+    drop();
     ws = new WebSocket(session.server.replace(/^http/, 'ws') + '/ws');
+    timer = setTimeout(again, ready);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => ws.send(JSON.stringify({ t: 'auth', token: session.token }));
     ws.onmessage = (e) => {
       if (typeof e.data !== 'string') return onMessage(e.data);
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
-      if (m.t === 'ready') delay = 500;
+      if (m.t === 'ready') { clearTimeout(timer); live = true; delay = 500; }
       onMessage(m);
     };
     ws.onclose = (e) => {
-      if (closed) return;
-      if (e.code === 4001) return window.dispatchEvent(new Event('logout'));
+      if (e.code === 4001) { close(); return window.dispatchEvent(new Event('logout')); }
+      clearTimeout(timer);
+      live = false;
       timer = setTimeout(open, (delay = Math.min(delay * 2, 10000)));
       onMessage({ t: 'disconnected' });
     };
   };
+  const again = () => { open(); onMessage({ t: 'disconnected' }); };
+  const close = () => { drop(); clearInterval(pulse); window.removeEventListener('online', again); };
+  // Windows notices a dead link only when something is sent; the server ignores the message.
+  const pulse = setInterval(() => {
+    const slept = Date.now() - beat > 120_000; // well over a minute: a hidden window may get its timers only that often
+    beat = Date.now();
+    if (slept) again();
+    else if (live) ws.send('{"t":"ping"}');
+  }, ping);
+  window.addEventListener('online', again);
   open();
   return {
     send: (m) => ws.readyState === 1 && ws.send(JSON.stringify(m)),
-    close: () => { closed = true; clearTimeout(timer); ws.close(); },
+    close,
   };
 }
 

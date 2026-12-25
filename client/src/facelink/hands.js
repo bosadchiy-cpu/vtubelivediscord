@@ -130,14 +130,24 @@ export function solveHand(side, image, world, face, aspect) {
 
 /** Smooths solved poses over time and eases a hand back to rest when it leaves the frame. */
 export class Hands {
-  constructor() { this.state = {}; this.target = {}; this.seen = { Left: -Infinity, Right: -Infinity }; this.last = null; this.count = 0; }
+  constructor() { this.state = {}; this.from = {}; this.target = {}; this.step = 33; this.seen = { Left: -Infinity, Right: -Infinity }; this.last = null; this.count = 0; }
   /** hands: [{ side, image, world }] with the user's side; face: { x, y, width } (frame units). */
   input(hands, face, aspect, now) {
     this.count = 0;
     if (!face) return;
     for (const h of hands) {
-      try { Object.assign(this.target, solveHand(h.side, h.image, h.world, face, aspect)); this.seen[h.side] = now; this.count++; } catch {}
+      try {
+        const next = solveHand(h.side, h.image, h.world, face, aspect), gap = now - this.seen[h.side];
+        for (const n in next) this.from[n] = gap < 300 ? this.shown(n, h.side, now) : next[n];
+        if (gap < 300) this.step += (gap - this.step) * 0.2;
+        Object.assign(this.target, next); this.seen[h.side] = now; this.count++;
+      } catch {}
     }
+  }
+  /** On the way to the last sample, as the head in motion.js: arms glide between the pictures of a slow camera too. */
+  shown(name, side, now) {
+    const a = (now - this.seen[side]) / (this.step * 1.25);
+    return a < 1 ? qslerp(this.from[name], this.target[name], a) : this.target[name];
   }
   /** Bone list in a fixed order, so the stream schema never changes while hands are on. */
   tick(now, { arms = true, smooth = 65 } = {}) {
@@ -146,7 +156,7 @@ export class Hands {
     const rest = restPose(arms), gain = smooth / 100;
     return HAND_BONES.map((name) => {
       const side = name.startsWith('Left') ? 'Left' : 'Right', live = now - this.seen[side] < 300;
-      const goal = live ? this.target[name] : rest[name];
+      const goal = live ? this.shown(name, side, now) : rest[name];
       const tau = live ? 0.045 + 0.09 * gain : 0.35;
       const prev = this.state[name] ?? rest[name];
       return [name, (this.state[name] = qslerp(prev, goal, 1 - Math.exp(-dt / tau)))];

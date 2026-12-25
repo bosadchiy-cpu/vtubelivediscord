@@ -24,6 +24,10 @@ export const PEAK = {
 };
 // Lip shapes of speech: own gain («Рот»), fast response, no waiting for the jaw.
 const SPEECH = /^Mouth(Funnel|Pucker|UpperUp|LowerDown|Close|Press|Roll)/;
+// How long the way to a new tracker sample takes, in sample intervals: the head and the gaze must glide,
+// expressions must stay as quick as they were, syllables and blinks are over within a sample or two.
+const glide = (k) => (axes.includes(k) || k.startsWith('EyeLook') ? 1.25 : k === 'JawOpen' || SPEECH.test(k) ? 0.25 : 0.5);
+const MUTED = -115; // dBFS; a muted or gated microphone sends zeros (-120), a quiet room after noise suppression about -98
 const basePeak = (k) => PEAK[k] ?? PEAK[k.replace(/(Left|Right|Upper|Lower)$/, '')];
 export const ranged = channels.filter((k) => basePeak(k));
 // Extra groups of Avatar_Link_v3.vrm, sent only with the v3 profile (70 + 30 = 100 channels).
@@ -87,7 +91,9 @@ export class Motion {
     this.options = { ...defaults };
     this.at = -Infinity;
     this.last = null;
-    this.raw = {};
+    this.raw = {}; // the last tracker sample
+    this.from = {}; // what the tick before it showed
+    this.step = 33; // usual time between samples, ms
     this.zero = {};
     this.noise = {};
     this.frames = null;
@@ -106,15 +112,27 @@ export class Motion {
   }
   /** Microphone level (dBFS of one ~20 ms block). Tracks the room noise (follows quiet moments in
    *  ~0.3 s, creeps up 1.5 dB/s so speech never becomes "noise") and the speaking level (rises in ~0.4 s,
-   *  sinks 0.7 dB/s), so any mic gain works without calibration. */
+   *  sinks 0.7 dB/s, but 3 dB/s while above the usual one so a shout is soon forgotten), so any mic gain works
+   *  without calibration. Digital silence (muted, noise gate) says nothing about the speaking level. */
   voice(db, now) {
     if (!Number.isFinite(db)) return;
-    const dt = clamp((now - (this.vAt ?? now)) / 1000, 0, 0.5), f = this.vFloor ?? db;
-    this.vFloor = clamp(db < f ? f + (db - f) * -Math.expm1(-dt / 0.3) : f + Math.min(db - f, 1.5 * dt), -100, -40);
-    const p = Math.max(this.vPeak ?? this.vFloor + 25, this.vFloor + 20);
-    this.vPeak = db > p ? p + (db - p) * -Math.expm1(-dt / 0.4) : Math.max(p - 0.7 * dt, this.vFloor + 20);
+    const dt = clamp((now - (this.vAt ?? now)) / 1000, 0, 0.5), silent = db < MUTED;
     this.vDb = db;
     this.vAt = now;
+    if (!silent) this.vHeard = now;
+    else if (this.vHeard === undefined) return;
+    const f = this.vFloor ?? Math.min(db, -60); // the first block may already be speech
+    this.vFloor = clamp(db < f ? f + (db - f) * -Math.expm1(-dt / 0.3) : f + Math.min(db - f, 1.5 * dt), -95, -40);
+    const p = Math.max(this.vPeak ?? this.vFloor + 25, this.vFloor + 20), usual = this.vUsual ?? p, sink = silent ? 0 : p > usual + 4 ? 3 : 0.7;
+    this.vPeak = db > p ? p + (db - p) * -Math.expm1(-dt / 0.4) : Math.max(p - sink * dt, this.vFloor + 20);
+    if (db > p - 12) { // usual: the average over the last 10 s of speech; quieter sounds are keys or breath
+      this.vTalk = Math.min(10, (this.vTalk ?? 0.02) + dt);
+      this.vUsual = usual + ((Math.max(db, this.vPeak) - usual) * dt) / this.vTalk;
+    }
+  }
+  /** Another microphone has another level: without this the mouth stays shut for up to 20 s. */
+  forgetVoice() {
+    this.vHeard = this.vFloor = this.vPeak = this.vUsual = this.vTalk = undefined;
   }
   /** Starts measuring this face's range: for 8 s the strongest movement of every channel is kept. */
   learn(now) {
@@ -123,6 +141,15 @@ export class Motion {
   input(frame, now) {
     const cur = normalize(frame);
     if (!cur) return false;
+    const gap = Math.min(now - this.at, 500), since = Math.min(this.last ?? now, now), from = {};
+    // The gaze of closing lids is garbage: keep the last good one.
+    this.shut = ['EyeBlinkLeft', 'EyeBlinkRight'].some((k) => cur[k] - (this.zero[k] ?? 0) > 0.42 * Math.max(0.45, 1 - (this.zero[k] ?? 0)));
+    if (this.shut && !this.frames)
+      for (const k of channels) if (k.startsWith('EyeLook')) cur[k] = this.raw[k] ?? cur[k];
+    for (const k of keys) from[k] = gap < 500 ? this.shown(k, since) : cur[k]; // a face that was lost starts afresh
+    if (gap < 500) this.step += (Math.min(gap, 150) - this.step) * 0.2;
+    this.from = from;
+    this.since = since;
     this.at = now;
     this.raw = cur;
     if (this.frames) {
@@ -139,22 +166,40 @@ export class Motion {
           this.zero[k] = x[x.length >> 1];
           this.noise[k] = x[Math.floor(x.length * 0.9)] - x[Math.floor(x.length * 0.1)];
         }
+        // A jaw that moved this much was talking: its median is a half-open mouth and its spread is no noise.
+        if (this.noise.JawOpen > 0.05) {
+          this.zero.JawOpen = this.frames.map((f) => f.JawOpen).sort((a, b) => a - b)[Math.floor(this.frames.length * 0.1)];
+          this.noise.JawOpen = 0.02;
+        }
+        this.jawCal = this.jawLow = this.zero.JawOpen;
         this.frames = null;
       }
+    } else if (this.jawCal > 0.1) {
+      // The mouth was ajar during calibration (a closed one stays below .1): the neutral follows the jaw down
+      // and creeps back up, so a face that rests this high and only looked down does not keep an open mouth.
+      const d = cur.JawOpen - this.jawLow;
+      this.jawLow += d < 0 ? d * -Math.expm1(-gap / 400) : Math.min(d, (0.02 * gap) / 1000);
+      this.zero.JawOpen = Math.min(this.jawCal, this.jawLow + 0.03);
     }
     return true;
+  }
+  /** The tracker gives 10-30 uneven samples per second and tick() runs at 30-60, so a value moves from what the
+   *  last tick showed to the new sample over about the usual time between samples instead of jumping. */
+  shown(k, now) {
+    const x = this.raw[k] ?? 0, a = (now - this.since) / (this.step * glide(k));
+    return a < 1 ? this.from[k] + (x - this.from[k]) * a : x;
   }
   tick(now) {
     const dt = clamp((now - (this.last ?? now - 16)) / 1000, 0.001, 0.08);
     this.last = now;
     const cfg = this.options,
-      ok = now - this.at < 320 && !this.frames,
+      ok = now - this.at < 500 && !this.frames,
       v = {},
       result = {};
     if (this.frames && now - this.at > 500) this.frames.length = 0;
     for (const k of keys) {
       const z = this.zero[k] ?? 0,
-        x = (this.raw[k] ?? 0) - z;
+        x = this.shown(k, now) - z;
       v[k] = !ok
         ? 0
         : axes.includes(k)
@@ -263,24 +308,27 @@ export class Motion {
     const free = clamp(1 - manualSum), freeExpr = v3 ? free : free * clamp(1 - softSum * 0.5);
     // Speech moves the jaw only 0.03-0.2 on a webcam, so the range is short and eased: small openings
     // show, a wide-open mouth still saturates. Dead zone = the threshold slider or the camera noise.
-    const jawDead = Math.max(cfg.jaw / 100, 2 * (this.noise.JawOpen || 0)), jawGain = Math.max(cfg.mouth, 1) / 100;
+    const jawDead = Math.max(cfg.jaw / 100, Math.min(0.04, 2 * (this.noise.JawOpen || 0))), jawGain = Math.max(cfg.mouth, 1) / 100;
     let jaw = 1 - (1 - scale(v.JawOpen, jawDead, jawDead + (0.35 - jawDead) / jawGain)) ** 2, talk = 0;
     // The microphone posts a level every 20 ms, silence included; none for 0.5 s means it is gone
-    // (denied, unplugged), and the camera takes the mouth back instead of leaving it shut.
-    if (cfg.voice && now - (this.vAt ?? -Infinity) < 500) {
+    // (denied, unplugged), only digital silence for 10 s means it is muted: the camera takes the mouth back.
+    const mic = cfg.voice && now - (this.vAt ?? -Infinity) < 500 ? { db: this.vDb, live: now - (this.vHeard ?? -Infinity) < 10000 } : null;
+    if (mic?.live) {
       // Speech opening from the microphone: loud syllables open, the dips between them close. The window
-      // sits under the speaking level; the threshold slider adds dB above the room noise. The camera
-      // still opens the mouth when it is clearly wide open (surprise, yawn), which speech never reaches.
-      const lo = Math.max(this.vFloor + 8 + cfg.jaw * 0.6, this.vPeak - 22 / jawGain);
-      talk = scale(this.vDb, lo, Math.max(lo + 3, this.vPeak - 3));
+      // sits under the speaking level; the threshold slider adds dB above the room noise, the gain slider
+      // narrows the window from above (120% = up to 3 dB under the speaking level; higher gains count less,
+      // or the mouth would hang open). The camera still opens the mouth when it is clearly wide open
+      // (surprise, yawn), which speech never reaches.
+      const lo = Math.max(this.vFloor + 8 + cfg.jaw * 0.6, this.vPeak - 22 / 1.2);
+      talk = scale(this.vDb, lo, lo + (Math.max(3, this.vPeak - 3 - lo) * 1.2) / Math.min(jawGain, 0.72 + 0.4 * jawGain));
       jaw = Math.max(talk, 1 - (1 - scale(v.JawOpen, 0.25, 0.55)) ** 2);
     }
     // A webcam estimates both irises noisily. Use one calibrated signed signal
     // per axis so opposing shapes cannot pull the eyes apart. Hold during blinks.
-    const delta = (k) => (this.raw[k] ?? 0) - (this.zero[k] ?? 0);
+    const delta = (k) => this.shown(k, now) - (this.zero[k] ?? 0);
     const gazeAxis = (key, difference) => {
       if (!ok || !cfg.eyes) return filter(key, 0, 0.12);
-      if (Math.max(v.EyeBlinkLeft, v.EyeBlinkRight) > 0.42) return this.state[key] || 0;
+      if (this.shut) return this.state[key] || 0;
       const target = Math.sign(difference) * scale(Math.abs(difference), 0.045, 0.56) * cfg.eyes / 100;
       return filter(key, target, 0.046 + 0.082 * gain);
     };
@@ -327,7 +375,7 @@ export class Motion {
         u = jaw;
         tau = 0.026 + 0.042 * gain;
       }
-      if (k === 'MouthClose') u = Math.min(jaw, scale(v.MouthClose, 0.05, 0.7));
+      if (k === 'MouthClose') u = Math.min(jaw, scale(v.MouthClose, 0.05, 0.7)) * (1 - talk); // the camera must not hold spoken lips shut
       if (SPEECH.test(k)) tau = 0.026 + 0.042 * gain;
       // MediaPipe fires stretch and dimples together with every smile; on the model that adds up to an
       // unnaturally wide mouth, so they fade as the smile grows.
@@ -375,10 +423,12 @@ export class Motion {
         this.learning = null;
       }
     }
+    // Signs for quat(): the head is a mirror picture of the person, with invertX it turns and tilts to their own side.
+    const signs = [cfg.invertY ? 1 : -1, cfg.invertX ? -1 : 1, cfg.invertX === cfg.invertZ ? -1 : 1];
     const angles = axes.map((k, i) =>
       filter(
         k,
-        ((v[k] * cfg.head) / 100) * ([cfg.invertY, cfg.invertX, cfg.invertZ][i] ? -1 : 1),
+        ((v[k] * cfg.head) / 100) * signs[i],
         0.033 + 0.112 * gain,
       ),
     );
@@ -395,6 +445,7 @@ export class Motion {
       autoWeight: this.yawning ? yawn : Math.max(0, ...Object.values(soft)),
       scores,
       voice: talk,
+      mic,
       wait: this.bad,
     };
   }

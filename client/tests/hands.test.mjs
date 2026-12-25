@@ -59,3 +59,16 @@ test('hands keep a fixed bone list, ease back to rest when lost, and rest lowers
   const right = chain(restPose(), 'Right');
   assert.ok(right.upper[1] < -0.9 && right.upper[0] > 0.2, 'right arm down and outwards');
 });
+
+test('a slow camera still moves the arm on every tick', () => {
+  const hands = new Hands(), speed = [];
+  let before = null;
+  for (let t = 0, next = 0, i = 0; t < 3000; t += 16) {
+    if (t >= next) { hands.input([makeHand('Left', { wrist: [0.88, 0.6 - t * 0.0001] })], FACE, ASPECT, t); next += [80, 120][i++ % 2]; } // 10 FPS, uneven
+    const q = hands.tick(t, { smooth: 0 })[0][1];
+    if (t > 1000) speed.push(Math.acos(Math.min(1, q.reduce((s, x, k) => s + x * before[k], 0))));
+    before = q;
+  }
+  const mean = speed.reduce((a, b) => a + b) / speed.length;
+  assert.ok(Math.min(...speed) > 0.6 * mean && Math.max(...speed) < 1.5 * mean, `${Math.min(...speed) / mean}..${Math.max(...speed) / mean}`);
+});

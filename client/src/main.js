@@ -3,9 +3,9 @@ import { listen, emitTo } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { check } from '@tauri-apps/plugin-updater';
 import { getVersion } from '@tauri-apps/api/app';
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { api, upload, connect, session, thumbUrl, fmtSize, getModel } from './api.js';
-import { makeThumb, createRenderer, DEFAULT_VIEW, clampView } from './render/index.js';
+import { WebviewWindow, getAllWebviewWindows } from '@tauri-apps/api/webviewWindow';
+import { api, upload, connect, session, thumbUrl, fmtSize, getModel, keepModel } from './api.js';
+import { makeThumb, createRenderer, DEFAULT_VIEW, clampView, retries, LOST } from './render/index.js';
 import { h } from './dom.js';
 import * as FL from './facelink/index.js';
 import { trackingPage } from './facelink/panel.js';
@@ -15,9 +15,10 @@ const app = document.getElementById('app');
 function toast(text, { error = false, action } = {}) {
   const t = h('div.toast', { class: error ? 'error' : '' }, h('span', {}, text), action && h('button.btn.primary', { onclick: () => { action.run(); t.remove(); } }, action.label));
   document.getElementById('toasts').append(t);
-  setTimeout(() => t.remove(), action ? 9000 : 4500);
+  setTimeout(() => t.remove(), action || error ? 9000 : 4500);
 }
-const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, { error: true }); } };
+// In the app the dialog plugin replaces confirm() with an async one: always await it. Rust errors are plain strings, without .message.
+const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message ?? e, { error: true }); } };
 
 const hue = (s) => [...s].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 7);
 const avatar = (tag, cls = '') => h('div.ava', { class: cls, style: `background:linear-gradient(135deg,hsl(${hue(tag)} 60% 50%),hsl(${(hue(tag) + 50) % 360} 60% 40%))` }, tag[0].toUpperCase());
@@ -118,7 +119,7 @@ function boot() {
   ws?.close();
   ws = connect((m) => {
     if (m.t === 'friends' || m.t === 'ready') loadFriends().catch(() => {});
-    if (m.t === 'ready') sendView(); // the server keeps framing in memory only
+    if (m.t === 'ready') { sendView(); loadModels().catch(() => {}); } // the server keeps framing in memory only
   });
   loadFriends().catch((e) => toast(e.message, { error: true }));
   loadModels().catch(() => {});
@@ -128,27 +129,37 @@ function boot() {
 const go = (page) => { S.page = page; render(); };
 
 // ---------- watching ----------
-const watch = (f) => openOverlay(f).catch((e) => toast('Не удалось открыть окно: ' + (e?.message || e), { error: true }));
+// One after another: two quick clicks would open two windows with one label, and only one of them could be closed.
+let opening = Promise.resolve();
+const watch = (f) => { opening = opening.then(() => openOverlay(f)).catch((e) => toast('Не удалось открыть окно: ' + (e?.message || e), { error: true })); };
+const show = () => emitTo('overlay', 'overlay-watch', { id: S.watching.id, name: S.watching.tag });
+// A choice made while the avatar window was loading did not reach it: once it listens, it says whom it shows.
+if (isTauri()) listen('overlay-ready', ({ payload: id }) => { if (S.watching && S.watching.id !== id) show(); });
 async function openOverlay(f) {
-  const existing = await WebviewWindow.getByLabel('overlay');
+  const existing = await WebviewWindow.getByLabel('overlay'), closed = () => { S.watching = null; render(); };
   S.watching = f;
   render();
-  if (existing) return emitTo('overlay', 'overlay-watch', { id: f.id, name: f.tag });
+  if (existing) {
+    existing.once('tauri://destroyed', closed); // this page may have been reloaded since the window was opened
+    return show();
+  }
   let g = null;
   try { g = JSON.parse(localStorage.overlayGeom || 'null'); } catch {}
+  if (g?.h < 40) g = null; // versions up to 1.5.0 could save the strip that Windows makes of a minimized window
   g ??= { w: 360, h: 480, x: screen.availWidth - 400, y: screen.availHeight - 520 };
-  // A monitor that was unplugged: bring the window (it has no taskbar button) back onto this screen.
+  // Bring the window (it has no taskbar button) onto this screen: the monitor it stood on may be unplugged.
+  // If that monitor is still there, overlay.js puts the window back exactly.
   const left = screen.availLeft ?? 0, top = screen.availTop ?? 0;
   g = { ...g, x: Math.min(Math.max(g.x, left - g.w + 80), left + screen.availWidth - 80), y: Math.min(Math.max(g.y, top), top + screen.availHeight - 80) };
   if (!localStorage.overlayGeom) localStorage.overlayLocked = '0'; // first time: let them place it
   const w = new WebviewWindow('overlay', {
     url: `overlay.html?id=${f.id}&name=${encodeURIComponent(f.tag)}`,
     title: `Avatar Link — ${f.tag}`,
-    transparent: true, decorations: false, alwaysOnTop: localStorage.overlayOnTop !== '0', skipTaskbar: true, shadow: false,
+    transparent: true, decorations: false, alwaysOnTop: localStorage.overlayOnTop !== '0', skipTaskbar: true, shadow: false, minimizable: false,
     resizable: true, focus: false, width: g.w, height: g.h, x: g.x, y: g.y,
   });
-  w.once('tauri://destroyed', () => { S.watching = null; render(); });
-  w.once('tauri://error', (e) => { S.watching = null; render(); toast('Не удалось открыть окно: ' + e.payload, { error: true }); });
+  w.once('tauri://destroyed', closed);
+  await new Promise((resolve, reject) => { w.once('tauri://created', resolve); w.once('tauri://error', (e) => { closed(); reject(e.payload); }); });
 }
 const closeOverlay = async () => (await WebviewWindow.getByLabel('overlay'))?.close();
 
@@ -158,7 +169,7 @@ function friendRow(f) {
   const acts = {
     friend: [
       f.live && h('button.btn.live', { onclick: () => watch(f) }, S.watching?.id === f.id ? 'Смотрите' : 'Смотреть'),
-      h('button.btn.danger', { title: 'Удалить из друзей', onclick: guard(async () => { if (confirm(`Удалить ${f.tag} из друзей?`)) { await api('DELETE', `/api/friends/${f.id}`); await loadFriends(); } }) }, 'Удалить'),
+      h('button.btn.danger', { title: 'Удалить из друзей', onclick: guard(async () => { if (await confirm(`Удалить ${f.tag} из друзей?`)) { await api('DELETE', `/api/friends/${f.id}`); await loadFriends(); } }) }, 'Удалить'),
     ],
     incoming: [
       h('button.btn.primary', { onclick: guard(async () => { await api('POST', `/api/friends/${f.id}/accept`); await loadFriends(); }) }, 'Принять'),
@@ -201,7 +212,7 @@ function pageFriends() {
 const thumbs = new Map(); // hash -> Promise<object URL>, so re-renders don't refetch
 function thumb(m) {
   const box = h('div.thumb', {}, m.kind === 'vrm' ? '3D' : '2D');
-  if (!thumbs.has(m.hash)) thumbs.set(m.hash, thumbUrl(m.hash).catch(() => null));
+  if (!thumbs.has(m.hash)) thumbs.set(m.hash, thumbUrl(m.hash).catch(() => { thumbs.delete(m.hash); return null; }));
   thumbs.get(m.hash).then((u) => u && box.replaceChildren(h('img', { src: u, alt: '' })));
   return box;
 }
@@ -222,11 +233,14 @@ const addModel = guard(async () => {
     const png = await makeThumb(kind, bytes).catch((e) => { throw new Error('Модель не открывается: ' + e.message); });
     step('Загрузка', 0);
     const m = await upload(`/api/models?kind=${kind}&name=${encodeURIComponent(name)}`, bytes, (p) => step('Загрузка', p));
+    // Another size = the server repacked the Live2D archive.
+    if (m.size === bytes.byteLength) await keepModel(m.hash, bytes).catch(() => {});
     await upload(`/api/models/${m.hash}/thumb`, png).catch(() => {});
     toast(`«${name}» добавлена в библиотеку`);
   } finally {
     S.uploading = null;
-    await loadModels();
+    render();
+    await loadModels().catch(() => {}); // must not replace the upload error
   }
 });
 
@@ -239,7 +253,7 @@ function pageLibrary() {
       up && h('div.card', {}, h('div.thumb', {}, '…'), h('div.info', {}, h('b', {}, up.name), h('span', {}, up.stage + (up.stage === 'Загрузка' ? ` ${Math.round(up.p * 100)}%` : '')), h('div.progress', {}, h('i', { style: `width:${up.p * 100}%` })))),
       S.models.map((m) => h('div.card', {},
         thumb(m), badge(m),
-        h('button.del', { title: 'Удалить', onclick: guard(async () => { if (confirm(`Удалить «${m.name}» с сервера?`)) { await api('DELETE', `/api/models/${m.hash}`); await loadModels(); } }) }, '✕'),
+        h('button.del', { title: 'Удалить', onclick: guard(async () => { if (await confirm(`Удалить «${m.name}» с сервера?`)) { await api('DELETE', `/api/models/${m.hash}`); await loadModels(); } }) }, '✕'),
         h('div.info', {}, h('b', {}, m.name), h('span', {}, fmtSize(m.size))),
         h('div', { style: 'padding:0 12px 12px' }, h('button.btn', { style: 'width:100%', disabled: S.stream.on && m.hash !== selModel()?.hash, title: S.stream.on ? 'Во время эфира модель не меняется' : '', onclick: () => { localStorage.streamModel = m.hash; go('stream'); } }, 'В эфир')),
       ))),
@@ -266,6 +280,7 @@ const SLIDERS = [
 
 let viewTimer = null;
 function sendView() {
+  if (!S.stream.on) return; // startStream() sends it; another PC of this account may be the one on air
   if (viewTimer) return; // throttle: dragging fires dozens of changes per second
   viewTimer = setTimeout(() => {
     viewTimer = null;
@@ -285,7 +300,7 @@ function setView(v) {
 }
 
 // One persistent preview: render() rebuilds the page, but this node (and its WebGL context) is reused.
-const preview = { hash: null, r: null, rev: 0, el: h('div.preview', { title: 'Тяните мышкой, колесо — масштаб' }) };
+const preview = { hash: null, r: null, rev: 0, pause: null, el: h('div.preview', { title: 'Тяните мышкой, колесо — масштаб' }) };
 let drag = null;
 preview.el.addEventListener('pointerdown', (e) => {
   drag = { x: e.clientX, y: e.clientY, v: viewOf(selModel().hash) };
@@ -303,26 +318,40 @@ preview.el.addEventListener('wheel', (e) => {
   setView({ ...v, h: v.h * (e.deltaY < 0 ? 1 / 1.1 : 1.1) });
 }, { passive: false });
 
-async function showPreview(m) {
-  if (preview.hash === m.hash) return;
+async function showPreview(m, again = false) {
+  if (preview.hash === m.hash && !again) return;
+  if (!again) preview.pause = retries();
   preview.hash = m.hash;
   const rev = ++preview.rev;
   preview.r?.dispose();
   preview.r = null;
-  preview.el.replaceChildren(h('span.muted', {}, 'Загрузка…'));
+  const note = h('span.muted', {}, 'Загрузка…');
+  preview.el.replaceChildren(note);
+  const failed = (text) => {
+    if (rev !== preview.rev) return;
+    preview.r?.dispose();
+    preview.r = null;
+    preview.el.replaceChildren(h('div', { style: 'text-align:center;padding:0 12px' }, h('p.muted', {}, 'Не удалось показать модель: ' + text),
+      h('button.btn', { onpointerdown: (ev) => ev.stopPropagation(), onclick: () => { preview.hash = null; showPreview(m); } }, 'Повторить')));
+  };
+  const lost = () => {
+    failed(LOST);
+    const wait = preview.pause();
+    if (wait) setTimeout(() => rev === preview.rev && showPreview(m, true), wait * 1000);
+  };
   try {
-    const bytes = await getModel(m.hash);
+    const bytes = await getModel(m.hash, (p) => { note.textContent = `Загрузка… ${Math.round(p * 100)}%`; });
     if (rev !== preview.rev) return;
     const canvas = h('canvas');
-    const r = await createRenderer(m.kind, canvas, bytes);
+    const r = await createRenderer(m.kind, canvas, bytes, lost, 2048);
     if (rev !== preview.rev) return r.dispose();
+    preview.r = r;
     preview.el.replaceChildren(canvas);
     r.resize(PW, PH);
     r.setView(viewOf(m.hash));
     r.render(0);
-    preview.r = r;
-  } catch {
-    if (rev === preview.rev) preview.el.replaceChildren(h('span.muted', {}, 'Не удалось показать модель'));
+  } catch (e) {
+    failed(e.message);
   }
 }
 
@@ -368,7 +397,7 @@ function pageStream() {
     h('h2', {}, 'Модель'),
     h('div.picks', { role: 'radiogroup', 'aria-label': 'Модель для эфира' }, S.models.map((m) => h('div.card.pick', {
       class: m.hash === sel.hash ? 'on' : '', role: 'radio', 'aria-checked': String(m.hash === sel.hash), 'aria-disabled': String(st.on), tabIndex: 0,
-      onclick: () => { if (!st.on) { localStorage.streamModel = m.hash; render(); sendView(); } },
+      onclick: () => { if (!st.on) { localStorage.streamModel = m.hash; render(); } },
       onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } },
     }, thumb(m), badge(m), h('div.info', {}, h('b', {}, m.name))))),
     h('h2', {}, 'Что видит друг'),
@@ -385,6 +414,7 @@ function pageStream() {
 }
 
 async function startStream(m, vmcPort) {
+  if (S.stream.on) return; // a second click on a busy page
   if (!isTauri()) throw new Error('Эфир работает только в приложении');
   const portOk = vmcPort >= 1024 && vmcPort <= 65535;
   if (m.kind === 'vrm' && !portOk) throw new Error('Порт должен быть от 1024 до 65535');
@@ -412,6 +442,8 @@ function streamStatus(p) {
   render();
 }
 if (isTauri()) {
+  invoke('stop_stream'); // a new page knows nothing of a stream that still runs
+  listen('quit', () => FL.stop()); // gives the camera its automatic exposure back
   listen('stream-status', ({ payload: p }) => {
     if (p.gen === S.stream.gen) streamStatus(p);
     else if (S.stream.starting && p.gen > S.stream.gen) S.stream.early = p;
@@ -432,7 +464,7 @@ if (isTauri()) {
 let checking = null;
 const findUpdate = () => (checking ??= (async () => {
   const u = S.update ? null : await check({ timeout: 30_000 });
-  if (u) { await u.download(); S.update = u; render(); }
+  if (u) { await u.download(undefined, { timeout: 30 * 60_000 }); S.update = u; render(); }
   return !!S.update;
 })().finally(() => { checking = null; }));
 const checkNow = async (e) => {
@@ -441,9 +473,15 @@ const checkNow = async (e) => {
   try { if (!(await findUpdate())) toast('У вас последняя версия'); } catch (err) { console.warn(err); toast('Не удалось проверить обновления', { error: true }); }
   b.disabled = false;
 };
-const installUpdate = async (e) => {
-  e.currentTarget.disabled = true;
-  try { await S.update.install(); } catch (err) { S.update = null; render(); toast('Обновление не установилось: ' + (err?.message || err), { error: true }); }
+const installUpdate = async () => {
+  const u = S.update;
+  S.update = null; // the bar goes away: no second click
+  FL.stop(); // the camera needs a moment to get its automatic exposure back
+  await new Promise((r) => setTimeout(r, 500));
+  try { await u.install(); } catch (err) {
+    toast(`Обновление не установилось: ${err?.message || err}. Разрешите Avatar Link в антивирусе, перезагрузите компьютер и попробуйте ещё раз`, { error: true });
+    for (const w of await getAllWebviewWindows()) w.show(); // the updater hides them all before it starts the installer
+  }
 };
 const updateBar = () => S.update && h('div.watchbar', { role: 'status' },
   h('b', {}, `Готово обновление ${S.update.version}`),
@@ -457,13 +495,13 @@ if (isTauri()) {
 }
 
 function settingsModal() {
-  const fps = +localStorage.fps || 30;
+  const fps = localStorage.fps ?? '';
   const close = () => { S.settings = false; render(); };
   return h('div.modal', { onclick: (e) => e.target === e.currentTarget && close() }, h('div.panel', { role: 'dialog', 'aria-label': 'Настройки' },
     h('h1', {}, 'Настройки'),
     h('h2', {}, 'Частота кадров аватара друга'),
-    h('div.seg', {}, [30, 60].map((n) => h('button', { class: fps === n ? 'on' : '', onclick: () => { localStorage.fps = n; render(); } }, `${n} FPS${n === 30 ? ' — экономно' : ' — плавно'}`))),
-    h('p.muted', { style: 'font-size:12px' }, 'Применится при следующем открытии окна аватара.'),
+    h('div.seg', {}, [['', 'Как у друга'], ['30', '30 FPS'], ['60', '60 FPS']].map(([n, label]) => h('button', { class: fps === n ? 'on' : '', onclick: () => { if (n) localStorage.fps = n; else localStorage.removeItem('fps'); render(); } }, label))),
+    h('p.muted', { style: 'font-size:12px' }, 'Меняется сразу. 60 FPS плавнее, но сильнее нагружает видеокарту.'),
     h('h2', {}, 'Сервер'),
     h('div', { style: 'overflow-wrap:anywhere' }, session.server),
     isTauri() && h('h2', {}, 'Версия'),
@@ -482,11 +520,12 @@ function render() {
   const me = session.user ?? { tag: 'Без входа#' };
   const main = h('main.main', {},
     updateBar(),
-    S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
+    S.watching && h('div.watchbar', { style: 'flex-wrap:wrap' }, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
       h('button.btn', { onclick: () => emitTo('overlay', 'overlay-toggle-lock') }, 'Закрепить / переместить'),
       h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { emitTo('overlay', 'overlay-toggle-top'); setTimeout(render, 150); } },
         localStorage.overlayOnTop !== '0' ? 'Поверх окон: вкл' : 'Поверх окон: выкл'),
-      h('button.btn', { onclick: closeOverlay }, 'Закрыть')),
+      h('button.btn', { onclick: closeOverlay }, 'Закрыть'),
+      h('span.muted', { style: 'flex-basis:100%;font-size:12px' }, 'Не видно поверх игры? Включите в игре режим «в окне без рамки».')),
     { friends: pageFriends, library: pageLibrary, stream: pageStream, tracking: () => trackingPage({ selModel, toast }) }[S.page]());
   const scroll = app.querySelector('.main')?.scrollTop ?? 0;
   const a = document.activeElement, key = a && app.contains(a) && a.matches('input:not([type=range]),textarea') && a.getAttribute('aria-label');
@@ -508,7 +547,12 @@ function render() {
   const again = key && app.querySelector(`[aria-label="${key}"]`);
   if (again) { again.focus(); try { again.setSelectionRange(...caret); } catch {} }
 }
-addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.settings) { S.settings = false; render(); } });
+addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && S.settings) { S.settings = false; render(); }
+  if (e.key === 'F5' || (e.ctrlKey && e.code === 'KeyR')) e.preventDefault(); // a reload would cut off the camera and the stream
+});
+// The page menu offers a reload too; text fields keep theirs for copy and paste.
+addEventListener('contextmenu', (e) => { if (!e.target.matches(':read-write')) e.preventDefault(); });
 
 // Tracking start/stop changes the nav dot and the Stream page source text.
 FL.subscribe((e) => { if (e.status) render(); });

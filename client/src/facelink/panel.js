@@ -3,10 +3,11 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { h } from '../dom.js';
 import { getModel, session } from '../api.js';
-import { createRenderer, clampView, viewControls } from '../render/index.js';
+import { createRenderer, clampView, viewControls, retries, LOST } from '../render/index.js';
 import { buttons, defaults, poses, v3extra } from './motion.js';
 import * as FL from './index.js';
 
@@ -21,7 +22,7 @@ const SLIDERS = [
   ['head', 'Движение головы', 100, ''],
   ['eyes', 'Движение глаз', 100, ''],
 ];
-const FLAGS = [['hands', 'Трекинг рук и пальцев (веб-камера)'], ['invertX', 'Поворот ↔ наоборот'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
+const FLAGS = [['hands', 'Трекинг рук и пальцев (веб-камера)'], ['invertX', 'Лево ↔ право наоборот (голова, глаза, мимика, руки)'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
 const TITLES = { SoftSmileLive: 'Лёгкая улыбка', LaughLive: 'Смех', CuriousLive: 'Интерес', IrritatedLive: 'Раздражение', GloatingLive: 'Злорадство', SuspiciousLive: 'Подозрение', DisapprovalLive: 'Неодобрение', PoutLive: 'Обида', SmirkLiveLeft: 'Ухмылка', SmirkLiveRight: 'Ухмылка', SkepticalLiveLeft: 'Недоверие', SkepticalLiveRight: 'Недоверие', SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть', Yawn: 'Зевок' };
 const EMOTIONS = [
   ['soft', 'Лёгкая улыбка', 'слабая улыбка'], ['joy', 'Радость', 'улыбка + щёки + прищур'], ['laugh', 'Смех', 'радость + открытый рот'],
@@ -33,6 +34,7 @@ const EMOTIONS = [
 ];
 const METERS = { mouth: 'Рот', voice: 'Голос → рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция', hands: 'Руки в кадре' };
 const PW = 360, PH = 480;
+const CALIBRATE = 'Смотрите прямо, рот закрыт, не говорите';
 // Head and shoulders, centred on the model's head bone; a dragged / zoomed framing is kept per model.
 const autoView = () => { const head = preview.r?.capabilities.head; return { cx: head?.cx ?? 0, cy: (head?.cy ?? 0.86) - 0.02, h: 0.42 }; };
 const viewKey = () => 'flView:' + preview.key;
@@ -48,7 +50,7 @@ let root = null;
 const ui = {};
 
 // ---------- preview: the avatar driven by the same frames that go out ----------
-const preview = { key: undefined, rev: 0, r: null, names: '', drawn: 0, local: localStorage.previewVrm || null };
+const preview = { key: undefined, rev: 0, r: null, names: '', drawn: 0, pause: retries(), local: localStorage.previewVrm || null };
 async function showPreview() {
   const m = ctx.selModel();
   const want = preview.local ? 'file:' + preview.local : m?.kind === 'vrm' ? m.hash : null;
@@ -63,12 +65,13 @@ async function showPreview() {
   if (!want) return ui.preview.replaceChildren(h('span.muted', { style: 'padding:14px;text-align:center' }, m?.kind === 'live2d'
     ? 'В эфире выбрана Live2D-модель. Веб-камера работает только с VRM: для Live2D эфир берёт мимику из VTube Studio.'
     : m ? 'Выберите VRM-модель на странице «Эфир» или откройте файл с диска' : 'Откройте VRM-модель кнопкой «Проверить VRM с диска»'));
-  ui.preview.replaceChildren(h('span.muted', {}, 'Загрузка модели…'));
+  const note = h('span.muted', {}, 'Загрузка модели…');
+  ui.preview.replaceChildren(note);
   try {
-    const bytes = preview.local ? await invoke('read_model', { path: preview.local }) : await getModel(m.hash);
+    const bytes = preview.local ? await invoke('read_model', { path: preview.local }) : await getModel(m.hash, (p) => { note.textContent = `Загрузка модели… ${Math.round(p * 100)}%`; });
     if (rev !== preview.rev) return;
     const canvas = h('canvas');
-    const r = await createRenderer('vrm', canvas, bytes);
+    const r = await createRenderer('vrm', canvas, bytes, () => broken(rev, LOST), 2048);
     if (rev !== preview.rev) return r.dispose();
     ui.preview.replaceChildren(canvas);
     r.resize(PW, PH);
@@ -81,17 +84,29 @@ async function showPreview() {
       ' · Эмоции ' + c.poses + '/' + poses.length + (c.v3 ? ' · Слои v3 ' + c.v3 + '/' + v3extra.length : '') + (preview.local ? ' · Только превью' : '') +
       (c.v3 && !FL.prefs.mapV3 ? ' · Это модель v3 или новее: включите «расширенную мимику» ниже' : '');
   } catch (e) {
-    if (rev === preview.rev) ui.preview.replaceChildren(h('span.muted', {}, 'Не удалось открыть модель: ' + e.message));
+    broken(rev, e.message ?? e);
   }
 }
+function broken(rev, why) {
+  if (rev !== preview.rev) return;
+  const wait = preview.pause(), again = () => { preview.key = undefined; showPreview(); };
+  ui.preview.replaceChildren(h('span.muted', { style: 'padding:14px;text-align:center' }, `Не удалось показать модель: ${why}. `,
+    wait ? `Ещё попытка через ${wait} с` : h('button.btn', { onclick: () => { preview.pause = retries(); again(); } }, 'Повторить')));
+  if (wait) setTimeout(() => { if (rev === preview.rev) again(); }, wait * 1000);
+}
+// A window in the tray or minimised still counts as visible for the page (document.hidden stays false).
+let shown = true;
+if (isTauri()) setInterval(async () => { const w = getCurrentWindow(); shown = await w.isVisible() && !(await w.isMinimized()); }, 1000);
 function drawPreview(out) {
   const r = preview.r;
-  if (!r || !ui.preview.isConnected || document.hidden) return;
+  if (!r || !ui.preview.isConnected || !shown) return;
   const names = Object.keys(out.blends), bones = FL.previewBones(out), key = names.join() + '|' + bones.join();
   if (key !== preview.names) { preview.names = key; r.setSchema(FL.previewSchema(names, bones)); }
   r.frame(FL.previewFrame(out));
   const now = performance.now();
-  if (now - preview.drawn < 33) return; // 30 FPS is plenty for a check
+  // Drawing takes time from the tracker, and that must come first: some 15 drawings a second without a graphics card, 5 for 3 detections on a slow one.
+  const pause = FL.state.mode !== 'camera' ? 0 : FL.state.delegate === 'CPU' ? Math.max(50, FL.state.ms) : FL.state.ms > 33 ? FL.state.ms * 0.6 : 0;
+  if (now - preview.drawn < pause || !FL.acceptFrame(now, preview.drawn, FL.prefs.rate)) return;
   r.render(Math.min((now - preview.drawn) / 1000, 0.1));
   preview.drawn = now;
 }
@@ -101,8 +116,9 @@ function statusText() {
   const s = FL.state, u = s.ui;
   if (s.mode === 'loading') return ['warn', 'Запуск', 'Разрешите доступ к камере · загрузка трекера'];
   if (s.mode === 'demo') return ['live', 'Тест', 'Поворот головы, взгляд, улыбка, моргание, рот, брови'];
+  if (s.waiting) return ['warn', 'Жду камеру', 'Трекинг продолжится сам, когда она заработает'];
   if (s.mode === 'camera') {
-    if (!u || u.cal) return ['warn', 'Калибровка', !u?.tx ? 'Поместите лицо в центр кадра' : u.wait ? 'Откройте глаза и расслабьте рот' : 'Смотрите прямо · рот закрыт'];
+    if (!u || u.cal) return ['warn', 'Калибровка', !u?.tx ? 'Поместите лицо в центр кадра' : u.wait ? 'Откройте глаза, закройте рот и помолчите' : CALIBRATE];
     if (!u.ok) return ['warn', 'Пауза', 'Лицо вне кадра'];
     if (u.learning > 0 && u.learning < 1) return ['warn', 'Диапазон ' + Math.round(u.learning * 100) + '%', 'Поднимите и нахмурьте брови, широко раскройте глаза, прищурьтесь, улыбнитесь, сморщите нос, надуйте и сожмите губы'];
     return ['live', 'Трекинг', s.pose ? 'Эмоция · ' + (TITLES[s.pose] || s.pose) : 'Мимика по лицу'];
@@ -146,6 +162,7 @@ function refresh() {
   ui.help.textContent = targetsHelp();
   ui.linkLabel.textContent = `Avatar Link · порт ${FL.linkPort()}`;
   if (!on) { ui.sent.textContent = 'Нет потока'; setMeters(null); }
+  micInfo();
   fpsInfo();
 }
 function setMeters(u) {
@@ -156,12 +173,21 @@ function setMeters(u) {
   }
 }
 
-// ---------- OBS window: the same frames, 30 per second ----------
+// The live level, so that a muted or wrong microphone is seen at once.
+function micInfo() {
+  const s = FL.state, mic = s.ui?.mic;
+  ui.micInfo.textContent = !FL.prefs.voice ? ''
+    : !mic && s.micNote ? s.micNote
+    : !s.ui ? 'Уровень появится, когда включите камеру.'
+    : (s.micNote ? s.micNote + ' ' : '') + (mic?.live ? `Микрофон: ${Math.round(mic.db)} дБ` : 'Микрофон молчит, рот пока по камере. Скажите что-нибудь. Если не поможет, включите микрофон или выберите другой.');
+}
+
+// ---------- OBS window: the same frames, at the chosen rate ----------
 let obsOpen = false, obsSent = 0;
 async function openObs() {
   if (!isTauri()) return ctx.toast('Окно для OBS работает только в приложении', { error: true });
   const existing = await WebviewWindow.getByLabel('obs');
-  if (existing) return existing.setFocus();
+  if (existing) { await existing.unminimize(); return existing.setFocus(); }
   const m = ctx.selModel();
   const src = preview.local ? 'file=' + encodeURIComponent(preview.local) : m?.kind === 'vrm' ? 'hash=' + m.hash : null;
   if (!src) return ctx.toast('Сначала откройте VRM-модель в превью', { error: true });
@@ -171,20 +197,24 @@ async function openObs() {
   w.once('tauri://error', (e) => { obsOpen = false; ctx.toast('Не удалось открыть окно: ' + e.payload, { error: true }); });
 }
 
+FL.pushRate();
 if (isTauri()) {
   listen('obs-ready', () => { obsOpen = true; });
   listen('obs-closed', () => { obsOpen = false; });
+  WebviewWindow.getByLabel('obs').then((w) => { if (w) obsOpen = true; }); // it outlives a reload of this page
 }
 
 FL.subscribe((e) => {
   if (e.frame) {
     const now = performance.now();
-    if (obsOpen && now - obsSent >= 33) { obsSent = now; emitTo('obs', 'obs-frame', e.frame).catch(() => {}); }
+    // mode 'off': the neutral frame that ends the tracking must arrive, or the avatar freezes in its last pose.
+    if (obsOpen && (FL.state.mode === 'off' || FL.acceptFrame(now, obsSent, FL.prefs.rate))) { obsSent = now; emitTo('obs', 'obs-frame', { ...e.frame, rate: FL.prefs.rate }).catch(() => {}); }
     return drawPreview(e.frame);
   }
   if (!root) return;
   if (e.ui) {
     setMeters(e.ui);
+    micInfo();
     const sc = e.ui.scores || {}, top = Math.max(0, ...Object.values(sc));
     for (const row of ui.map) {
       const x = sc[row.dataset.k] || 0, p = Math.round(100 * x) + '%';
@@ -199,6 +229,7 @@ FL.subscribe((e) => {
     ui.dot.className = 'dot ' + dot; ui.state.textContent = state; ui.hud.textContent = hud;
     return;
   }
+  if (e.devices) fillCameras();
   if (e.fps != null || e.cam != null) fpsInfo();
   if (e.status) refresh();
 });
@@ -220,21 +251,23 @@ function fpsInfo() {
 }
 
 async function fillCameras() {
-  try {
-    const list = await FL.cameras();
-    if (list.length) {
-      ui.device.replaceChildren(h('option', { value: '' }, 'Основная камера'), ...list.map((c) => h('option', { value: c.id }, c.label)));
-      ui.device.value = list.some((c) => c.id === FL.prefs.device) ? FL.prefs.device : '';
-    }
-  } catch {}
-  try {
-    const list = await FL.microphones();
-    if (!list.length) return;
-    ui.mic.replaceChildren(h('option', { value: '' }, 'Микрофон Windows по умолчанию'), ...list.map((c) => h('option', { value: c.id }, c.label)));
-    ui.mic.value = list.some((c) => c.id === FL.prefs.mic) ? FL.prefs.mic : '';
-  } catch {}
+  const fill = (el, list, chosen) => {
+    el.replaceChildren(el.options[0], ...list.map((c) => h('option', { value: c.id }, c.label)));
+    el.value = list.some((c) => c.id === chosen) ? chosen : '';
+  };
+  try { fill(ui.device, await FL.cameras(), FL.prefs.device); } catch {}
+  try { fill(ui.mic, await FL.microphones(), FL.prefs.mic); } catch {}
 }
 
+function rebuild() {
+  const fresh = build();
+  root.replaceWith(fresh);
+  root = fresh;
+  preview.key = undefined;
+  showPreview();
+  refresh();
+  fillCameras();
+}
 function build() {
   const p = FL.prefs;
   const knob = ([k, label, max, hint]) => {
@@ -249,9 +282,9 @@ function build() {
   ui.hud = h('span.muted', {}, '');
   ui.fps = h('span.muted', {}, '— FPS');
   ui.fpsHint = h('span.muted', { style: 'font-size:12px' }, '');
-  const rate = h('div.seg', { role: 'radiogroup', 'aria-label': 'Частота камеры' }, FL.FPS_CHOICES.map((n) => h('button', {
-    class: p.fps === n ? 'on' : '', role: 'radio', 'aria-checked': String(p.fps === n),
-    onclick: (e) => { for (const b of rate.children) { b.classList.toggle('on', b === e.currentTarget); b.setAttribute('aria-checked', String(b === e.currentTarget)); } FL.setFps(n); },
+  const choice = (label, list, value, set) => h('div.seg', { role: 'radiogroup', 'aria-label': label }, list.map((n) => h('button', {
+    class: value === n ? 'on' : '', role: 'radio', 'aria-checked': String(value === n),
+    onclick: ({ currentTarget: on }) => { for (const b of on.parentNode.children) { b.classList.toggle('on', b === on); b.setAttribute('aria-checked', String(b === on)); } set(n); },
   }, n + ' FPS')));
   ui.sent = h('span.muted', {}, 'Нет потока');
   ui.preview = h('div.preview.fl-preview');
@@ -259,12 +292,13 @@ function build() {
   ui.profile = h('p.muted', { style: 'font-size:12px;overflow-wrap:anywhere', role: 'status' });
   ui.returnModel = h('button.btn', { hidden: true, onclick: () => { preview.local = null; localStorage.removeItem('previewVrm'); showPreview(); } }, 'Вернуться к модели эфира');
   ui.start = h('button.btn.primary', { onclick: () => FL.startCamera() }, 'Включить камеру');
-  ui.cal = h('button.btn', { onclick: () => FL.calibrate(), title: 'Две секунды смотрите прямо, рот закрыт' }, 'Калибровка');
+  ui.cal = h('button.btn', { onclick: () => FL.calibrate(), title: 'Две секунды: ' + CALIBRATE.toLowerCase() }, 'Калибровка');
   ui.learn = h('button.btn', { onclick: () => FL.learnRange(), title: '8 секунд: покажите все движения лица в полную силу — трекер подстроит чувствительность под вас' }, 'Мой диапазон');
   ui.forget = h('button.btn', { onclick: () => FL.forgetRange(), title: 'Вернуть стандартный диапазон для веб-камеры' }, 'Сбросить диапазон');
   ui.demo = h('button.btn', { onclick: () => FL.startDemo(), title: '6 секунд тестовых движений без камеры' }, '▷ Тест без камеры');
   ui.device = h('select.input', { onchange: (e) => { p.device = e.target.value; FL.savePrefs(); } }, h('option', { value: '' }, 'Основная камера'));
   ui.mic = h('select.input', { onchange: (e) => { p.mic = e.target.value; FL.savePrefs(); FL.voiceChanged(); } }, h('option', { value: '' }, 'Микрофон Windows по умолчанию'));
+  ui.micInfo = h('p.muted', { style: 'font-size:12px;margin:-8px 0 10px' }, '');
   ui.msg = h('p.muted', { role: 'status' }, '');
   ui.help = h('p.muted', { style: 'font-size:12px' }, '');
   ui.linkLabel = h('span', {}, '');
@@ -278,8 +312,8 @@ function build() {
   }));
 
   const sliders = h('div', {}, SLIDERS.map(knob));
-  const preset = (sens, strength) => { Object.assign(p, { autoSens: sens, auto: strength }); FL.savePrefs(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); };
-  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults, { range: p.range }); FL.savePrefs(); FL.voiceChanged(); const fresh = build(); root.replaceWith(fresh); root = fresh; preview.key = undefined; showPreview(); refresh(); } }, 'Сбросить');
+  const preset = (sens, strength, fps) => { Object.assign(p, { autoSens: sens, auto: strength }); FL.setRate(fps); rebuild(); };
+  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults, { range: p.range }); FL.savePrefs(); FL.voiceChanged(); rebuild(); } }, 'Сбросить');
 
   return h('div.fl', {},
     h('div.page-head', {}, h('h1', {}, 'Трекинг лица'), h('span.muted', {}, 'Веб-камера на этом ПК · MediaPipe · видео никуда не отправляется')),
@@ -292,7 +326,7 @@ function build() {
               h('div.status', {}, ui.dot, ui.state), ui.hud, ui.fps, ui.sent,
               h('div.fl-buttons', {}, ui.start, ui.cal, ui.learn, ui.forget, ui.demo),
               h('label.field', {}, h('span.muted', {}, 'Камера'), ui.device),
-              h('div.field', {}, h('span.muted', {}, 'Частота камеры · меняется на лету'), rate),
+              h('div.field', {}, h('span.muted', {}, 'Частота камеры · меняется на лету'), choice('Частота камеры', FL.FPS_CHOICES, p.fps, FL.setFps)),
               ui.fpsHint,
               check('holdFps', 'Держать частоту: укорачивать выдержку камеры', () => { if (!FL.prefs.holdFps) FL.releaseExposure(); }),
               h('button.btn', { onclick: async () => {
@@ -301,14 +335,15 @@ function build() {
                 if (path) { preview.key = null; preview.local = path; localStorage.previewVrm = path; showPreview(); }
               } }, 'Проверить VRM с диска'),
               h('span.muted', { style: 'font-size:12px' }, 'Файл не загружается на сервер'),
-              h('button.btn', { onclick: openObs, title: 'Окно с аватаром на зелёном фоне: в OBS добавьте «Захват окна» и фильтр «Хромакей»' }, 'Окно для OBS'))),
+              h('button.btn', { onclick: openObs, title: 'Окно с аватаром на зелёном фоне' }, 'Окно для OBS'),
+              h('span.muted', { style: 'font-size:12px' }, 'В OBS: «Захват окна», метод захвата «Windows 10 (1903 и выше)», фильтр «Хромакей». Окно не сворачивайте.'))),
           ui.profile, ui.returnModel, ui.msg),
         h('h2', {}, 'Сигналы'),
         h('div.panel', {}, meters),
         h('h2', {}, 'Карта выражений'),
         h('p.muted', { style: 'font-size:12px;margin-top:-4px' }, 'Сколько каждое сочетание набирает прямо сейчас. Эмоция включается, когда её полоса заметно выше остальных; порог двигает «Чувствительность».'),
         h('div.panel.fl-meters', {}, ui.map = EMOTIONS.map(([k, title, recipe]) => {
-          const bar = h('i'), out = h('output', {}, '0%');
+          const bar = h('i', { style: 'width:0' }), out = h('output', {}, '0%');
           return h('div', { 'data-k': k, title: recipe }, h('span.muted', {}, title, ' ', out), h('div.progress', {}, bar), h('span.muted', { style: 'font-size:11px' }, recipe));
         }))),
       h('div', {},
@@ -322,14 +357,17 @@ function build() {
           h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Включайте, только если Avatar Link v3, v4 или v5 стоит и в превью, и у получателя (VSeeFace, эфир). Меняется при выключенной камере.')),
         h('h2', {}, 'Рот при речи'),
         h('div.panel', {}, check('voice', 'Открывать рот по голосу (микрофон), а не по камере', () => FL.voiceChanged()),
-          h('label.field', {}, h('span.muted', {}, 'Микрофон'), ui.mic),
+          h('label.field', {}, h('span.muted', {}, 'Микрофон'), ui.mic), ui.micInfo,
           h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Челюсть открывается по громкости речи, сама подстраивается под микрофон и шум комнаты. Губы, улыбка и эмоции остаются по камере; широко открытый рот без звука (удивление, зевок) камера тоже покажет. Ползунки «Рот и речь» и «Порог» работают и здесь. Звук никуда не передаётся. Без наушников рот откроет и звук из колонок.')),
         h('h2', {}, 'Плавность и мимика'),
         h('div.panel', {}, h('div.seg', { style: 'margin-bottom:10px' },
-          h('button', { onclick: () => preset(100, 60), title: 'Чувствительность авто-эмоций 100%, сила 60%' }, 'Обычный'),
-          h('button', { onclick: () => preset(150, 90), title: 'Чувствительность авто-эмоций 150%, сила 90%' }, 'Стримерский')), sliders, h('div', { style: 'display:flex;justify-content:space-between;align-items:center' }, h('span.muted', { style: 'font-size:12px' }, 'Меняется сразу, без перезапуска'), reset)),
+          h('button', { onclick: () => preset(100, 60, 30), title: 'Чувствительность авто-эмоций 100%, сила 60%, плавность 30 FPS' }, 'Обычный'),
+          h('button', { onclick: () => preset(150, 90, 60), title: 'Чувствительность авто-эмоций 150%, сила 90%, плавность 60 FPS' }, 'Стримерский')),
+          h('div.field', {}, h('span.muted', {}, 'Плавность аватара'), choice('Плавность аватара', FL.RATE_CHOICES, p.rate, FL.setRate),
+            h('span.muted', { style: 'font-size:12px' }, 'Аватар двигается с этой частотой, даже если камера даёт меньше кадров.')), sliders, h('div', { style: 'display:flex;justify-content:space-between;align-items:center' }, h('span.muted', { style: 'font-size:12px' }, 'Меняется сразу, без перезапуска'), reset)),
         h('h2', {}, 'Ориентация'),
-        h('div.panel.fl-flags', {}, FLAGS.map(([k, label]) => check(k, label))))),
+        h('div.panel.fl-flags', {}, FLAGS.map(([k, label]) => check(k, label)),
+          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Без «наоборот» аватар повторяет вас как зеркало. В VSeeFace «Лево ↔ право» меняет только голову.')))),
     h('h2', {}, 'Ручные эмоции'),
     h('p.muted', { style: 'font-size:12px;margin-top:-4px' }, 'Плавно сменяют мимику по лицу, пока выбраны. Повторный клик — обратно к лицу. Без ARKit-форм в модели работают Радость, Злость, Грусть, Веселье и Удивление.'),
     ui.poses,

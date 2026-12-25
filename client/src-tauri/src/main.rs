@@ -8,6 +8,8 @@ use std::{
     fs,
     io::Write,
     path::{Component, Path},
+    thread,
+    time::{Duration, Instant},
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -133,6 +135,79 @@ fn set_on_top(window: tauri::WebviewWindow, on: bool) {
     }
 }
 
+/// Forgets a saved "Block" for the camera and the microphone of our page, so the next request asks
+/// the user again. Grants nothing by itself.
+#[tauri::command(async)] // waits for the main thread, so it must not run on it
+fn allow_media(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use webview2_com::{Microsoft::Web::WebView2::Win32::*, SetPermissionStateCompletedHandler};
+        use windows_core::{Interface, HSTRING};
+        let err = |e: &dyn std::fmt::Display| format!("Не удалось сбросить запрет камеры и микрофона: {e}");
+        let origin = HSTRING::from(window.url().map_err(|e| err(&e))?.origin().ascii_serialization());
+        let (tx, rx) = std::sync::mpsc::channel();
+        window
+            .with_webview(move |w| {
+                let reset = || unsafe {
+                    let profile = w.controller().CoreWebView2()?.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile4>()?;
+                    for kind in [COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE] {
+                        let tx = tx.clone();
+                        let done = SetPermissionStateCompletedHandler::create(Box::new(move |r| {
+                            let _ = tx.send(r);
+                            Ok(())
+                        }));
+                        profile.SetPermissionState(kind, &origin, COREWEBVIEW2_PERMISSION_STATE_DEFAULT, &done)?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = reset() {
+                    let _ = tx.send(Err(e));
+                }
+            })
+            .map_err(|e| err(&e))?;
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(5)).map_err(|e| err(&e))?.map_err(|e| err(&e))?;
+        }
+    }
+    Ok(())
+}
+
+/// A dead page process leaves its window blank for ever and wry ignores it. Load the page again, at most
+/// once a minute per window; if the browser process behind all windows died, restart the program.
+#[cfg(windows)]
+fn revive() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    const PAUSE: Duration = Duration::from_secs(60);
+    let start = Instant::now();
+    tauri::plugin::Builder::new("revive")
+        .on_webview_ready(move |view| {
+            let v = view.clone();
+            let mut next = start; // no reload before this time
+            let _ = view.with_webview(move |w| {
+                let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    unsafe { args.ProcessFailedKind(&mut kind)? };
+                    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                        let (v, at) = (v.clone(), next.max(Instant::now()));
+                        next = at + PAUSE;
+                        thread::spawn(move || {
+                            thread::sleep(at.saturating_duration_since(Instant::now()));
+                            let _ = v.reload();
+                        });
+                    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0 {
+                        // Dead right after the start: another start would end the same way.
+                        if start.elapsed() < PAUSE { v.app_handle().exit(1) } else { v.app_handle().request_restart() }
+                    }
+                    Ok(())
+                }));
+                let _ = unsafe { w.controller().CoreWebView2().and_then(|c| c.add_ProcessFailed(&failed, &mut 0)) };
+            });
+        })
+        .build()
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -145,13 +220,16 @@ fn main() {
     // The stream's wss:// and the updater's https:// share one process-wide TLS backend.
     #[allow(deprecated)] // only flags missing post-quantum key exchange
     let _ = rustls::crypto::ring::default_provider().install_default();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(revive());
+    builder
         // A second launch (shortcut clicked while the app sits in the tray) just shows the running one.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(stream::Streams::default())
-        .invoke_handler(tauri::generate_handler![read_model, set_on_top, facelink::vmc_send, stream::start_stream, stream::stop_stream])
+        .invoke_handler(tauri::generate_handler![read_model, set_on_top, facelink::vmc_send, stream::start_stream, stream::stop_stream, stream::set_stream_fps, allow_media])
         .setup(|app| {
             #[cfg(windows)]
             on_top::install();
@@ -173,7 +251,15 @@ fn main() {
                     "top" => {
                         let _ = app.emit_to("overlay", "overlay-toggle-top", ());
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        // The page gives the webcam its automatic exposure back.
+                        let _ = app.emit_to("main", "quit", ());
+                        let app = app.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(500));
+                            app.exit(0);
+                        });
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
@@ -221,5 +307,46 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(names.contains(&"m.model3.json".to_string()) && names.contains(&"m.moc3".to_string()) && names.contains(&"tex/0.png".to_string()));
         assert!(!names.iter().any(|n| n.contains("private")), "{names:?}");
+    }
+
+    /// Needs WebView2: kills the page process of a hidden window and waits for a fresh page.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_dead_page_is_loaded_again() {
+        let mut cx = tauri::generate_context!();
+        cx.config_mut().identifier = "app.avatarlink.test".into();
+        cx.config_mut().app.windows.clear();
+        let code = tauri::Builder::default()
+            .any_thread()
+            .plugin(revive())
+            .setup(|app| {
+                let w = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External("about:blank".parse()?))
+                    .visible(false)
+                    .data_directory(std::env::temp_dir().join("al-wv"))
+                    .build()?;
+                let app = app.handle().clone();
+                thread::spawn(move || {
+                    let ask = |js: &str| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        w.eval_with_callback(js, move |r| { let _ = tx.send(r); }).unwrap();
+                        rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default()
+                    };
+                    let old = ask("window.old = 1");
+                    w.with_webview(|w| unsafe {
+                        let none = windows_core::w!("{}");
+                        w.controller().CoreWebView2().unwrap().CallDevToolsProtocolMethod(windows_core::w!("Page.crash"), none, None).unwrap();
+                    }).unwrap();
+                    thread::sleep(Duration::from_secs(3));
+                    let new = ask("typeof old");
+                    println!("before {old}, after {new}");
+                    app.exit((old != "1" || new != "\"undefined\"") as i32);
+                });
+                Ok(())
+            })
+            .build(cx)
+            .unwrap()
+            .run_return(|_, _| {});
+        assert_eq!(code, 0);
     }
 }

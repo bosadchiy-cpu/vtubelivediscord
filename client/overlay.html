@@ -7,8 +7,8 @@
     html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; user-select: none; font: 13px system-ui, 'Segoe UI', sans-serif; }
     #stage { position: absolute; inset: 0; }
     #stage canvas { width: 100%; height: 100%; display: block; }
-    #msg { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px;
-      background: rgba(15, 18, 24, .82); color: #dfe6ee; white-space: nowrap; pointer-events: none; }
+    #msg { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); padding: 6px 12px; border-radius: 14px;
+      background: rgba(15, 18, 24, .82); color: #dfe6ee; width: max-content; max-width: 85%; box-sizing: border-box; text-align: center; white-space: pre-line; pointer-events: none; }
     #msg:empty { display: none; }
     #frame { position: absolute; inset: 0; border: 2px dashed rgba(102, 192, 244, .9); border-radius: 10px; display: none; cursor: move;
       background: rgba(102, 192, 244, .06); }
@@ -27,7 +27,7 @@
     #bar button:hover { background: rgba(255, 255, 255, .12); }
     #bar button.on { background: rgba(102, 192, 244, .3); }
     #bar .sep { width: 1px; height: 18px; background: rgba(255, 255, 255, .2); margin: 0 3px; }
-    #bar #pct { font-size: 12px; min-width: 48px; }
+    #bar #pct, #bar #retry { font-size: 12px; min-width: 48px; }
     #bar #close:hover { background: #c1394c; }
   </style>
 </head>
@@ -41,6 +41,7 @@
     <span class="sep"></span>
     <button id="framebtn" title="Свой кадр: двигать и приближать аватар">🔍</button>
     <button id="reset" title="Вернуть кадр стримера" hidden>↺</button>
+    <button id="retry" title="Загрузить модель ещё раз" hidden>Повторить</button>
     <button id="top" title="Поверх всех окон">📌</button>
     <button id="move" title="Переместить окно">✥</button>
     <button id="close" title="Закрыть" aria-label="Закрыть">×</button>
