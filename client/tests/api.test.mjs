@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createRequire } from 'node:module';
-import { api, upload, connect, getModel, keepModel, session } from '../src/api.js';
+import { api, upload, connect, getModel, keepModel, avatarUrl, mailState, nickOf, loginOf, formerName, session } from '../src/api.js';
 
 const { WebSocketServer } = createRequire(new URL('../../server/package.json', import.meta.url))('ws');
 const limits = { tries: 3, first: 150, stall: 150 };
@@ -29,6 +29,9 @@ const answers = {
   cut(res) { answers.half(res); setTimeout(() => res.destroy(), 30); },
   file(res) { res.writeHead(200, { 'Content-Length': data.length }); res.end(data); },
   json(res) { res.end('{"ok":true}'); },
+  mailOff(res) { res.end('{"ok":true,"mail":"off"}'); },
+  mailOk(res) { res.end('{"ok":true,"mail":"ok"}'); },
+  mailBad(res) { res.end('{"ok":true,"mail":"auth"}'); },
   gone(res) { res.writeHead(404).end('{"error":"Не найдено"}'); },
   down(res) { res.writeHead(503).end(); },
   signedOut(res) { res.writeHead(401).end('{"error":"Нужно войти"}'); },
@@ -73,6 +76,21 @@ test('an uploaded model is served from the cache, which keeps the newest 30', as
   assert.ok(stores.get('models').has(`${session.server}/api/models/mine10`));
 });
 
+test('a profile picture is fetched once with the token; a refused one is just absent', async () => {
+  plan.set('/api/avatars/face', ['file']);
+  plan.set('/api/avatars/hidden', ['gone']);
+  assert.match(await avatarUrl('face', limits), /^blob:/);
+  assert.match(await avatarUrl('face', limits), /^blob:/);
+  assert.deepEqual(log.filter((l) => l.includes('/avatars/')), ['GET /api/avatars/face Bearer secret']);
+  assert.equal(await avatarUrl('hidden', limits), null);
+});
+
+test('only the nick is shown; an old server and an old stored sign-in have just the tag', () => {
+  assert.deepEqual([{ tag: 'Мика#0042', nick: 'Мика0042' }, { tag: 'Мика#0042' }, { tag: 'Без входа#' }].map(nickOf), ['Мика0042', 'Мика', 'Без входа']);
+  assert.deepEqual([{ tag: 'Мика#0042', nick: 'Мика0042' }, { tag: 'Мика#0042' }].map(loginOf), ['Мика0042', 'Мика#0042']);
+  assert.deepEqual([{ tag: 'Мика#0042', nick: 'Мика0042' }, { tag: 'Мика#0042', nick: 'Мика' }, { tag: 'Мика#0042' }].map(formerName), ['Мика', '', '']);
+});
+
 test('GET is retried, POST waits for a working connection and is sent once', async () => {
   plan.set('/api/friends', ['hang', 'json']);
   assert.deepEqual(await api('GET', '/api/friends', undefined, limits), { ok: true });
@@ -85,6 +103,13 @@ test('GET is retried, POST waits for a working connection and is sent once', asy
   session.token = 'secret';
   assert.equal(seen('/health'), 2);
   assert.deepEqual(log.filter((l) => l.startsWith('POST')), ['POST /api/logout Bearer secret']);
+});
+
+test('mail is offered only if the server has it: not by an old one, not without a login', async () => {
+  const says = [];
+  for (const answer of ['json', 'mailOff', 'mailOk', 'mailBad']) { plan.set('/health', [answer]); says.push(await mailState()); }
+  plan.delete('/health');
+  assert.deepEqual(says, ['', '', 'ok', 'auth']);
 });
 
 test('401 logs out only the session that asked', async () => {

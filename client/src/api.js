@@ -8,6 +8,13 @@ export const session = {
   set user(v) { v ? (localStorage.user = JSON.stringify(v)) : localStorage.removeItem('user'); },
 };
 
+/** Without digits. Servers and stored sign-ins from before the nicks have only the tag "Ник#1234". */
+export const nickOf = (u) => u.nick ?? u.tag.replace(/#\d*$/, '');
+/** What finds this account on its server: an old server needs the digits. */
+export const loginOf = (u) => u.nick ?? u.tag;
+/** The name before the nicks came, if an older account holds it and this one got digits; otherwise ''. */
+export const formerName = (u) => { const name = nickOf({ tag: u.tag }); return name === nickOf(u) ? '' : name; };
+
 const OFFLINE = 'Сервер недоступен. Проверьте интернет, VPN, дату и время на компьютере'; // a wrong date breaks HTTPS
 
 // A new connection to the server sometimes hangs without an error (measured: 14 of 40; it stays hung for 21 s), and
@@ -68,6 +75,12 @@ export async function api(method, path, body, limits) {
   return j;
 }
 
+/** What the server says about its mail: 'ok', 'checking' or what is wrong; '' if it has none or is too old to know. */
+export async function mailState() {
+  const { mail } = await api('GET', '/health');
+  return !mail || mail === 'off' ? '' : mail;
+}
+
 // XHR because fetch has no upload progress. No limit on the total time: a large model over a slow uplink takes minutes.
 export async function upload(path, body, onProgress, { stall = 60_000, answer = 120_000, ...limits } = {}) {
   await warmUp(limits);
@@ -120,15 +133,16 @@ export async function getModel(hash, onProgress, limits) {
   return r.blob.arrayBuffer();
 }
 
-export async function thumbUrl(hash, limits) {
-  const url = `${modelUrl(hash)}/thumb`;
-  const hit = await cached('thumbs', url);
+async function pictureUrl(store, url, limits) {
+  const hit = await cached(store, url);
   if (hit) return URL.createObjectURL(await hit.blob());
   const r = await getFile(url, limits);
   if (!r.ok) return null;
-  await keep('thumbs', url, r.blob).catch(() => {});
+  await keep(store, url, r.blob).catch(() => {});
   return URL.createObjectURL(r.blob);
 }
+export const thumbUrl = (hash, limits) => pictureUrl('thumbs', `${modelUrl(hash)}/thumb`, limits);
+export const avatarUrl = (hash, limits) => pictureUrl('avatars', `${session.server}/api/avatars/${hash}`, limits);
 
 /** Auto-reconnecting control socket. `ready` must stay within 5 s: servers before 1.6.0 answer a later sign-in with 4001, a logout. */
 export function connect(onMessage, { ready = 5000, ping = 15_000 } = {}) {

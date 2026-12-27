@@ -8,3 +8,4 @@ release/
 client/public/live2dcubismcore.min.js
 client/dev/
 client/public/facelink/
+.env

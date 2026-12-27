@@ -11,6 +11,9 @@ button { cursor: pointer; }
 h1 { font-size: 22px; margin: 0; font-weight: 650; }
 h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 26px 0 10px; font-weight: 600; }
 .muted { color: var(--muted); }
+.link { border: 0; background: none; padding: 0; color: var(--accent); font-size: 13px; }
+.link:hover { text-decoration: underline; }
+[hidden] { display: none !important; }
 
 .btn { border: 0; border-radius: 8px; padding: 8px 14px; background: var(--panel2); transition: background .15s, transform .05s; white-space: nowrap; }
 .btn:hover { background: #283043; }
@@ -25,8 +28,8 @@ h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: v
 .input:focus { border-color: var(--accent); }
 
 /* auth */
-.auth { height: 100%; display: grid; place-items: center; background: radial-gradient(1200px 600px at 20% 0%, #1d2a44 0%, var(--bg) 60%); }
-.auth-card { width: 360px; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 28px; box-shadow: 0 20px 60px #0008; }
+.auth { height: 100%; overflow-y: auto; display: grid; place-items: center; background: radial-gradient(1200px 600px at 20% 0%, #1d2a44 0%, var(--bg) 60%); }
+.auth-card { width: 360px; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 28px; box-shadow: 0 20px 60px #0008; overflow-wrap: anywhere; }
 .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; }
 .logo img { width: 34px; height: 34px; }
 .tabs { display: flex; gap: 4px; background: var(--bg); border-radius: 10px; padding: 4px; margin: 22px 0 18px; }
@@ -34,7 +37,7 @@ h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: v
 .tabs button.on { background: var(--panel2); color: var(--text); }
 .field { display: grid; gap: 6px; margin-bottom: 14px; }
 .field label { font-size: 12px; color: var(--muted); }
-.err { color: var(--live); min-height: 20px; font-size: 13px; }
+.err { color: var(--live); min-height: 20px; margin: 6px 0 8px; font-size: 13px; }
 details { margin-top: 14px; color: var(--muted); font-size: 13px; }
 details .input { margin-top: 8px; }
 
@@ -48,9 +51,9 @@ details .input { margin-top: 8px; }
 .nav .count { margin-left: auto; background: var(--live); color: #fff; border-radius: 999px; padding: 0 7px; font-size: 12px; }
 .nav .dot { margin-left: auto; }
 .me { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 10px; background: var(--bg); }
-.me .tag { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.me .tag small { color: var(--muted); font-weight: 400; }
+.me .nick { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .me button { border: 0; background: none; color: var(--muted); padding: 4px; border-radius: 6px; }
+.me .self { padding: 0; border-radius: 50%; }
 .me button:hover { color: var(--text); background: var(--panel2); }
 .main { overflow-y: auto; padding: 28px 34px; }
 .page-head { display: flex; align-items: center; gap: 16px; justify-content: space-between; flex-wrap: wrap; }
@@ -60,6 +63,9 @@ details .input { margin-top: 8px; }
 
 /* avatars + status */
 .ava { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; color: #fff; flex: none; position: relative; }
+.ava img { width: 100%; height: 100%; border-radius: 50%; display: block; }
+.ava.big { width: 72px; height: 72px; font-size: 28px; }
+.ava.big::after { display: none; }
 .ava::after { content: ''; position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--panel); background: #556; }
 .ava.online::after { background: var(--ok); }
 .ava.live::after { background: var(--live); }
@@ -74,9 +80,8 @@ details .input { margin-top: 8px; }
 .list { display: grid; gap: 6px; }
 .row { display: flex; align-items: center; gap: 12px; background: var(--panel); border: 1px solid transparent; border-radius: var(--radius); padding: 10px 14px; }
 .row:hover { border-color: var(--line); }
-.row .who { flex: 1; min-width: 0; }
+.row .who { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .row .who b { font-weight: 600; }
-.row .who b small { color: var(--muted); font-weight: 400; }
 .row .who div { font-size: 12px; color: var(--muted); }
 .row .who .is-live { color: var(--live); font-weight: 600; }
 .row .who .is-online { color: var(--ok); }
@@ -143,6 +148,12 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 /* settings modal */
 .modal { position: fixed; inset: 0; background: #000a; display: grid; place-items: center; z-index: 10; overflow-y: auto; }
 .modal .panel { width: 420px; }
+.profile { display: flex; align-items: center; gap: 16px; overflow-wrap: anywhere; }
+.profile .acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.mail { margin-top: 16px; overflow-wrap: anywhere; }
+.mail .is-ok { color: var(--ok); }
+.mail p { margin: 4px 0 10px; font-size: 12px; }
+.mail .acts { display: flex; flex-wrap: wrap; gap: 8px; }
 .modal .watchbar { margin: 10px 0 0; }
 .seg { display: flex; gap: 4px; background: var(--bg); border-radius: 8px; padding: 3px; }
 .seg button { flex: 1; border: 0; background: none; padding: 6px; border-radius: 6px; color: var(--muted); }
@@ -150,7 +161,7 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 
 #toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 20; }
 .toast { background: var(--panel2); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 10px; padding: 10px 14px;
-  box-shadow: 0 10px 30px #0008; display: flex; gap: 12px; align-items: center; max-width: 360px; animation: in .2s ease-out; }
+  box-shadow: 0 10px 30px #0008; display: flex; gap: 12px; align-items: center; max-width: 360px; overflow-wrap: anywhere; animation: in .2s ease-out; }
 .toast.error { border-left-color: var(--live); }
 @keyframes in { from { transform: translateY(8px); opacity: 0; } }
 .fl-meters > div.lead > span:first-child { color: var(--text); font-weight: 600; }

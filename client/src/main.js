@@ -4,9 +4,9 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { check } from '@tauri-apps/plugin-updater';
 import { getVersion } from '@tauri-apps/api/app';
 import { WebviewWindow, getAllWebviewWindows } from '@tauri-apps/api/webviewWindow';
-import { api, upload, connect, session, thumbUrl, fmtSize, getModel, keepModel } from './api.js';
+import { api, upload, connect, session, mailState, nickOf, loginOf, formerName, thumbUrl, avatarUrl, fmtSize, getModel, keepModel } from './api.js';
 import { makeThumb, createRenderer, DEFAULT_VIEW, clampView, retries, LOST } from './render/index.js';
-import { h } from './dom.js';
+import { h, squarePng } from './dom.js';
 import * as FL from './facelink/index.js';
 import { trackingPage } from './facelink/panel.js';
 
@@ -21,8 +21,17 @@ function toast(text, { error = false, action } = {}) {
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message ?? e, { error: true }); } };
 
 const hue = (s) => [...s].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 7);
-const avatar = (tag, cls = '') => h('div.ava', { class: cls, style: `background:linear-gradient(135deg,hsl(${hue(tag)} 60% 50%),hsl(${(hue(tag) + 50) % 360} 60% 40%))` }, tag[0].toUpperCase());
-const tagEl = (tag) => { const i = tag.lastIndexOf('#'); return h('b', {}, tag.slice(0, i), h('small', {}, tag.slice(i))); };
+const pictures = new Map(); // hash -> Promise<object URL>, so re-renders don't refetch
+function fill(box, hash, load) {
+  if (!pictures.has(hash)) pictures.set(hash, load(hash).catch(() => { pictures.delete(hash); return null; }));
+  pictures.get(hash).then((u) => u && box.replaceChildren(h('img', { src: u, alt: '' })));
+  return box;
+}
+/** The user's picture; the first letter while it loads or if there is none. */
+function avatar(u, cls = '') {
+  const box = h('div.ava', { class: cls, style: `background:linear-gradient(135deg,hsl(${hue(u.tag)} 60% 50%),hsl(${(hue(u.tag) + 50) % 360} 60% 40%))` }, nickOf(u)[0].toUpperCase());
+  return u.ava ? fill(box, u.ava, avatarUrl) : box;
+}
 
 // ---------- state ----------
 const S = {
@@ -33,6 +42,9 @@ const S = {
   watching: null,
   stream: { gen: 0, on: false, state: 'stopped', msg: '', viewers: 0 },
   settings: false,
+  mail: null, // { mail, pending }; null: the server has no mail
+  mailForm: '', // 'set' or 'remove'
+  savingAva: false,
   version: '',
   update: null, // downloaded and verified, waits for a click
   updating: '', // what the update check is doing right now
@@ -40,8 +52,47 @@ const S = {
 let ws = null;
 
 // ---------- auth ----------
+const spam = (address = '') => `Письма не видно? Проверьте${address} папку «Спам». Код действует 15 минут. Новый можно запросить раз в минуту, не больше 5 раз в день.`;
+const DOWN = 'Почта на сервере сейчас не работает, письмо может не прийти. Попробуйте позже.';
+const mailDown = (state) => !!state && state !== 'ok' && state !== 'checking';
+const codeInput = () => h('input.input', { name: 'code', required: true, inputMode: 'numeric', autocomplete: 'one-time-code', placeholder: '8 цифр', 'aria-label': 'Код из письма' });
 function renderAuth(mode = 'login', error = '', typed = {}) {
-  const isReg = mode === 'register';
+  const isReg = mode === 'register', isForgot = mode === 'forgot', isReset = mode === 'reset';
+  // Unknown until the server answers: shown then, without a re-render that would drop what is being typed.
+  const mail = h('div.field', { hidden: true }, h('label', {}, 'Почта (необязательно)'), h('input.input', { name: 'mail', type: 'email', value: typed.mail ?? '', maxLength: 254, autocomplete: 'email' }),
+    h('div.muted', { style: 'font-size:12px' }, 'Нужна, только чтобы восстановить пароль, если вы его забудете.'));
+  const forgot = h('button.link', { type: 'button', hidden: true, onclick: () => renderAuth('forgot', '', { tag: form.elements.tag.value }) }, 'Забыли пароль?');
+  const down = h('p.muted', { hidden: true, role: 'status', style: 'font-size:13px' }, DOWN);
+  let timer;
+  const askMail = async (later) => {
+    clearTimeout(timer);
+    const again = (ms) => { timer = setTimeout(() => form.isConnected && askMail(), ms); };
+    let state = '';
+    try { state = await mailState(); if (later) again(later); } catch { again(5000); } // the server may be back soon
+    mail.hidden = forgot.hidden = !state;
+    down.hidden = !mailDown(state);
+  };
+  const sendCode = (tag) => api('POST', '/api/forgot', { tag });
+  const err = h('div.err', { role: 'alert' }, error);
+  // The server never says that it is too early for a new code, so the button waits: a minute and the 2 s the letter may be put off.
+  const resend = isReset && h('button.btn', { type: 'button', style: 'width:100%;margin-top:8px', onclick: guard(async () => {
+    resend.disabled = true;
+    try { await sendCode(typed.tag); } catch (e) { resend.disabled = false; throw e; }
+    form.elements.code.value = err.textContent = '';
+    toast('Запрос на новый код отправлен');
+    asked();
+  }) });
+  const asked = () => {
+    const end = Date.now() + 65_000;
+    const tick = () => {
+      const left = Math.ceil((end - Date.now()) / 1000);
+      resend.disabled = left > 0;
+      resend.textContent = left > 0 ? `Отправить ещё раз через ${left} с` : 'Отправить код ещё раз';
+      if (left > 0 && form.isConnected) setTimeout(tick, 1000);
+    };
+    tick();
+    askMail(15_000); // by then the server knows whether the letter went out
+  };
   const form = h('form', {
     onsubmit: async (e) => {
       e.preventDefault();
@@ -49,29 +100,50 @@ function renderAuth(mode = 'login', error = '', typed = {}) {
       session.server = String(f.get('server') || session.server);
       const btn = form.querySelector('button[type=submit]');
       btn.disabled = true;
+      err.textContent = '';
       try {
+        if (isForgot) { await sendCode(f.get('tag')); return renderAuth('reset', '', { tag: f.get('tag') }); }
+        const address = mail.hidden ? '' : String(f.get('mail') ?? '').trim();
         const r = isReg
-          ? await api('POST', '/api/register', { name: f.get('name'), password: f.get('password') })
+          ? await api('POST', '/api/register', { name: f.get('name'), password: f.get('password'), ...(address && { mail: address }) })
+          : isReset ? await api('POST', '/api/reset', { tag: typed.tag, code: f.get('code'), password: f.get('password') })
           : await api('POST', '/api/login', { tag: f.get('tag'), password: f.get('password') });
         session.token = r.token;
         session.user = r.user;
         localStorage.removeItem('offline');
-        if (isReg) toast(`Ваш тег: ${r.user.tag} — по нему вас найдут друзья`);
+        if (isReg) toast(`Ваш ник: ${loginOf(r.user)} — по нему вас найдут друзья`);
+        if (isReset) toast('Пароль изменён. На других устройствах войдите с новым');
         boot();
-      } catch (err) {
-        renderAuth(mode, err.message, { name: f.get('name'), tag: f.get('tag') });
+        if (address) openSettings(); // the code is typed there
+      } catch (e) {
+        if (!isReset) return renderAuth(mode, e.message, { name: f.get('name'), tag: f.get('tag'), mail: f.get('mail') });
+        err.textContent = e.message; // the new password stays: it is the code that is wrong
+        btn.disabled = false;
+        form.elements.code.focus();
+        form.elements.code.select();
       }
     },
   },
     isReg
       ? h('div.field', {}, h('label', {}, 'Ник'), h('input.input', { name: 'name', value: typed.name ?? '', required: true, minLength: 2, maxLength: 24, autocomplete: 'username', placeholder: 'Например, Mika' }))
-      : h('div.field', {}, h('label', {}, 'Тег'), h('input.input', { name: 'tag', value: typed.tag ?? '', required: true, autocomplete: 'username', placeholder: 'Ник#1234' })),
-    h('div.field', {}, h('label', {}, 'Пароль'), h('input.input', { name: 'password', type: 'password', required: true, minLength: 8, autocomplete: isReg ? 'new-password' : 'current-password' })),
-    h('div.err', { role: 'alert' }, error),
-    h('button.btn.primary', { type: 'submit', style: 'width:100%;padding:11px' }, isReg ? 'Создать аккаунт' : 'Войти'),
-    h('details', {}, h('summary', {}, 'Сервер'), h('input.input', { name: 'server', value: session.server, placeholder: 'https://avatar.example.com' })),
-    h('button.btn', { type: 'button', style: 'width:100%;margin-top:14px', onclick: () => { localStorage.offline = '1'; S.page = 'tracking'; render(); } }, 'Без входа — только трекинг'),
-    h('p.muted', { style: 'font-size:12px;text-align:center;margin:6px 0 0' }, 'Камера, превью и вывод в VSeeFace без аккаунта. Друзьям и эфиру нужен вход.'),
+      : isReset
+      ? [h('p', {}, `Если к аккаунту ${typed.tag} привязана подтверждённая почта, туда отправлен код.`), h('p.muted', { style: 'font-size:12px' }, spam()),
+        h('div.field', {}, h('label', {}, 'Код из письма'), codeInput())]
+      : h('div.field', {}, h('label', {}, 'Ник'), h('input.input', { name: 'tag', value: typed.tag ?? '', required: true, autocomplete: 'username' })),
+    isForgot
+      ? h('p.muted', { style: 'font-size:12px' }, 'Пришлём код на почту, которую вы подтвердили в профиле. Если почты в профиле нет, восстановить пароль нельзя.')
+      : h('div.field', {}, h('label', {}, isReset ? 'Новый пароль' : 'Пароль'), h('input.input', { name: 'password', type: 'password', required: true, minLength: 8, autocomplete: isReg || isReset ? 'new-password' : 'current-password' })),
+    isReg && mail,
+    mode === 'login' && forgot,
+    (isForgot || isReset) && down,
+    err,
+    h('button.btn.primary', { type: 'submit', style: 'width:100%;padding:11px' }, { register: 'Создать аккаунт', forgot: 'Отправить код', reset: 'Сменить пароль и войти' }[mode] ?? 'Войти'),
+    resend,
+    h('details', {}, h('summary', {}, 'Сервер'), h('input.input', { name: 'server', value: session.server, placeholder: 'https://avatar.example.com', onchange: (e) => { session.server = e.target.value || session.server; askMail(); } })),
+    !isForgot && !isReset && [
+      h('button.btn', { type: 'button', style: 'width:100%;margin-top:14px', onclick: () => { localStorage.offline = '1'; S.page = 'tracking'; render(); } }, 'Без входа — только трекинг'),
+      h('p.muted', { style: 'font-size:12px;text-align:center;margin:6px 0 0' }, 'Камера, превью и вывод в VSeeFace без аккаунта. Друзьям и эфиру нужен вход.'),
+    ],
   );
   app.replaceChildren(h('div.auth', {}, h('div.auth-card', {},
     h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Vtubster'),
@@ -79,7 +151,8 @@ function renderAuth(mode = 'login', error = '', typed = {}) {
       h('button', { type: 'button', class: !isReg ? 'on' : '', onclick: () => renderAuth('login') }, 'Вход'),
       h('button', { type: 'button', class: isReg ? 'on' : '', onclick: () => renderAuth('register') }, 'Регистрация')),
     form)));
-  (typed.tag || typed.name ? form.querySelector('input[name=password]') : form.querySelector('input')).focus();
+  [...form.querySelectorAll('input:not([name=mail])')].find((i) => !i.value)?.focus();
+  if (isReset) asked(); else askMail();
 }
 
 function logout() {
@@ -93,9 +166,10 @@ function logout() {
   localStorage.removeItem('offline');
   closeOverlay();
   if (isTauri()) WebviewWindow.getByLabel('obs').then((w) => w?.close()).catch(() => {});
-  Object.assign(S, { page: 'friends', friends: [], models: [], uploading: null, watching: null, settings: false, addTag: '' });
+  Object.assign(S, { page: 'friends', friends: [], models: [], uploading: null, watching: null, settings: false, mail: null, mailForm: '', addTag: '' });
+  drawMail();
   Object.assign(S.stream, { on: false, state: 'stopped', msg: '', viewers: 0 });
-  thumbs.clear();
+  pictures.clear();
   renderAuth();
 }
 addEventListener('logout', () => { if (session.token) { session.token = ''; toast('Сессия истекла, войдите снова', { error: true }); logout(); } });
@@ -106,9 +180,16 @@ async function loadFriends() {
   S.friends = await api('GET', '/api/friends');
   for (const f of S.friends) {
     const p = prev.get(f.id);
-    if (f.live && p && !p.live) toast(`${f.tag} начал эфир`, { action: { label: 'Смотреть', run: () => watch(f) } });
-    if (f.status === 'incoming' && !p) toast(`${f.tag} хочет добавить вас в друзья`, { action: { label: 'Открыть', run: () => go('friends') } });
+    if (f.live && p && !p.live) toast(`${nickOf(f)} начал эфир`, { action: { label: 'Смотреть', run: () => watch(f) } });
+    if (f.status === 'incoming' && !p) toast(`${nickOf(f)} хочет добавить вас в друзья`, { action: { label: 'Открыть', run: () => go('friends') } });
   }
+  render();
+}
+// The stored user may come from an older version, and the picture may have been changed on another PC.
+async function loadMe() {
+  const { token } = session, me = await api('GET', '/api/me');
+  if (token !== session.token) return;
+  session.user = me;
   render();
 }
 async function loadModels() {
@@ -120,10 +201,11 @@ function boot() {
   ws?.close();
   ws = connect((m) => {
     if (m.t === 'friends' || m.t === 'ready') loadFriends().catch(() => {});
-    if (m.t === 'ready') { sendView(); loadModels().catch(() => {}); } // the server keeps framing in memory only
+    if (m.t === 'ready') { sendView(); loadMe().catch(() => {}); loadModels().catch(() => {}); } // the server keeps framing in memory only
   });
   loadFriends().catch((e) => toast(e.message, { error: true }));
   loadModels().catch(() => {});
+  loadMail().then(() => { if (S.mail?.pending && !S.mail.mail && !S.settings) toast('Почта не подтверждена', { action: { label: 'Ввести код', run: openSettings } }); }, () => {});
   render();
 }
 
@@ -133,7 +215,7 @@ const go = (page) => { S.page = page; render(); };
 // One after another: two quick clicks would open two windows with one label, and only one of them could be closed.
 let opening = Promise.resolve();
 const watch = (f) => { opening = opening.then(() => openOverlay(f)).catch((e) => toast('Не удалось открыть окно: ' + (e?.message || e), { error: true })); };
-const show = () => emitTo('overlay', 'overlay-watch', { id: S.watching.id, name: S.watching.tag });
+const show = () => emitTo('overlay', 'overlay-watch', { id: S.watching.id, name: nickOf(S.watching) });
 // A choice made while the avatar window was loading did not reach it: once it listens, it says whom it shows.
 if (isTauri()) listen('overlay-ready', ({ payload: id }) => { if (S.watching && S.watching.id !== id) show(); });
 async function openOverlay(f) {
@@ -154,8 +236,8 @@ async function openOverlay(f) {
   g = { ...g, x: Math.min(Math.max(g.x, left - g.w + 80), left + screen.availWidth - 80), y: Math.min(Math.max(g.y, top), top + screen.availHeight - 80) };
   if (!localStorage.overlayGeom) localStorage.overlayLocked = '0'; // first time: let them place it
   const w = new WebviewWindow('overlay', {
-    url: `overlay.html?id=${f.id}&name=${encodeURIComponent(f.tag)}`,
-    title: `Vtubster — ${f.tag}`,
+    url: `overlay.html?id=${f.id}&name=${encodeURIComponent(nickOf(f))}`,
+    title: `Vtubster — ${nickOf(f)}`,
     transparent: true, decorations: false, alwaysOnTop: localStorage.overlayOnTop !== '0', skipTaskbar: true, shadow: false, minimizable: false,
     resizable: true, focus: false, width: g.w, height: g.h, x: g.x, y: g.y,
   });
@@ -170,7 +252,7 @@ function friendRow(f) {
   const acts = {
     friend: [
       f.live && h('button.btn.live', { onclick: () => watch(f) }, S.watching?.id === f.id ? 'Смотрите' : 'Смотреть'),
-      h('button.btn.danger', { title: 'Удалить из друзей', onclick: guard(async () => { if (await confirm(`Удалить ${f.tag} из друзей?`)) { await api('DELETE', `/api/friends/${f.id}`); await loadFriends(); } }) }, 'Удалить'),
+      h('button.btn.danger', { title: 'Удалить из друзей', onclick: guard(async () => { if (await confirm(`Удалить ${nickOf(f)} из друзей?`)) { await api('DELETE', `/api/friends/${f.id}`); await loadFriends(); } }) }, 'Удалить'),
     ],
     incoming: [
       h('button.btn.primary', { onclick: guard(async () => { await api('POST', `/api/friends/${f.id}/accept`); await loadFriends(); }) }, 'Принять'),
@@ -179,11 +261,11 @@ function friendRow(f) {
     outgoing: [h('button.btn', { onclick: guard(async () => { await api('DELETE', `/api/friends/${f.id}`); await loadFriends(); }) }, 'Отменить')],
   }[f.status];
   const sub = { friend: f.live ? h('span.is-live', {}, '● В эфире') : f.online ? h('span.is-online', {}, 'В сети') : 'Не в сети', incoming: 'Хочет добавить вас в друзья', outgoing: 'Заявка отправлена' }[f.status];
-  return h('div.row', { class: f.live ? 'live' : '' }, avatar(f.tag, state), h('div.who', {}, tagEl(f.tag), h('div', {}, sub)), h('div.acts', {}, acts));
+  return h('div.row', { class: f.live ? 'live' : '' }, avatar(f, state), h('div.who', {}, h('b', {}, nickOf(f)), h('div', {}, sub)), h('div.acts', {}, acts));
 }
 
 function pageFriends() {
-  const input = h('input.input', { value: S.addTag ?? '', oninput: (e) => { S.addTag = e.target.value; }, placeholder: 'Ник#1234', 'aria-label': 'Тег друга', required: true, pattern: '.+#\\d{1,4}' });
+  const input = h('input.input', { value: S.addTag ?? '', oninput: (e) => { S.addTag = e.target.value; }, placeholder: 'Ник друга', 'aria-label': 'Ник друга', required: true });
   const add = h('form.add', {
     onsubmit: guard(async (e) => {
       e.preventDefault();
@@ -194,7 +276,7 @@ function pageFriends() {
     }),
   }, input, h('button.btn.primary', {}, 'Добавить'));
 
-  const by = (pred) => S.friends.filter(pred).sort((a, b) => a.tag.localeCompare(b.tag));
+  const by = (pred) => S.friends.filter(pred).sort((a, b) => nickOf(a).localeCompare(nickOf(b)));
   const groups = [
     ['Заявки в друзья', by((f) => f.status === 'incoming')],
     ['В эфире', by((f) => f.status === 'friend' && f.live)],
@@ -206,17 +288,11 @@ function pageFriends() {
     h('div.page-head', {}, h('h1', {}, 'Друзья'), add),
     S.friends.length
       ? groups.filter(([, l]) => l.length).map(([title, l]) => [h('h2', {}, `${title} — ${l.length}`), h('div.list', {}, l.map(friendRow))])
-      : h('div.empty', { style: 'margin-top:24px' }, h('b', {}, 'Пока никого нет'), `Отправьте другу свой тег ${session.user.tag} или добавьте его по тегу.`),
+      : h('div.empty', { style: 'margin-top:24px' }, h('b', {}, 'Пока никого нет'), `Отправьте другу свой ник ${loginOf(session.user)} или добавьте его по нику.`),
   ];
 }
 
-const thumbs = new Map(); // hash -> Promise<object URL>, so re-renders don't refetch
-function thumb(m) {
-  const box = h('div.thumb', {}, m.kind === 'vrm' ? '3D' : '2D');
-  if (!thumbs.has(m.hash)) thumbs.set(m.hash, thumbUrl(m.hash).catch(() => { thumbs.delete(m.hash); return null; }));
-  thumbs.get(m.hash).then((u) => u && box.replaceChildren(h('img', { src: u, alt: '' })));
-  return box;
-}
+const thumb = (m) => fill(h('div.thumb', {}, m.kind === 'vrm' ? '3D' : '2D'), m.hash, thumbUrl);
 const badge = (m) => h('span.badge', {}, m.kind === 'vrm' ? 'VRM' : 'Live2D');
 
 const addModel = guard(async () => {
@@ -506,11 +582,101 @@ if (isTauri()) {
   setInterval(quiet, 4 * 3600_000);
 }
 
+// One input for good: render() rebuilds the page while the file dialog is open.
+const picker = h('input', { type: 'file', accept: 'image/*', onchange: () => { const [file] = picker.files; picker.value = ''; if (file) saveAva(file); } });
+const saveAva = guard(async (file) => {
+  const { token } = session;
+  S.savingAva = true;
+  render();
+  try {
+    const me = file ? await upload('/api/me/avatar', await squarePng(file, 256)) : await api('DELETE', '/api/me/avatar');
+    if (token === session.token) session.user = me;
+  } finally {
+    S.savingAva = false;
+    render();
+  }
+});
+// ---------- mail for a forgotten password ----------
+// One node for good: render() rebuilds the page at any moment and must not drop what is being typed.
+const mailBox = h('div.mail');
+const mailNote = h('p.muted', { hidden: true, role: 'status' }, DOWN);
+async function loadMail() {
+  const { token } = session, state = await mailState();
+  const mail = state ? await api('GET', '/api/me/mail') : null;
+  if (token !== session.token) return;
+  mailNote.hidden = !mailDown(state);
+  if (JSON.stringify(mail) === JSON.stringify(S.mail)) return; // a redraw drops what is typed
+  S.mail = mail;
+  drawMail();
+}
+let mailTimer;
+/** Now and once more when the server knows whether the last letter went out. */
+const checkMail = () => {
+  clearTimeout(mailTimer);
+  mailTimer = setTimeout(() => S.settings && loadMail().catch(() => {}), 15_000);
+  loadMail().catch(() => {});
+};
+const mailForm = (form) => { S.mailForm = form; drawMail(); };
+const mailCall = async (method, path, body) => {
+  Object.assign(S.mail, await api(method, '/api/me/mail' + path, body));
+  mailForm('');
+  checkMail();
+};
+/** A form that cannot be sent twice at once. */
+const once = (fn, ...kids) => {
+  const form = h('form', { onsubmit: guard(async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector('.primary, .danger');
+    btn.disabled = true;
+    try { await fn(Object.fromEntries(new FormData(form))); } finally { btn.disabled = false; }
+  }) }, kids);
+  return form;
+};
+function drawMail() {
+  const m = S.mail, note = (text) => h('p.muted', {}, text);
+  if (!m) return mailBox.replaceChildren();
+  const cancel = h('button.btn', { type: 'button', onclick: () => mailForm('') }, 'Отмена');
+  const password = h('div.field', {}, h('label', {}, 'Пароль от аккаунта'), h('input.input', { name: 'password', type: 'password', required: true, autocomplete: 'current-password', 'aria-label': 'Пароль от аккаунта' }));
+  const edit = (label) => h('button.btn', { type: 'button', onclick: () => { mailForm('set'); mailBox.querySelector('input').focus(); } }, label);
+  const remove = h('button.btn.danger', { type: 'button', onclick: () => { mailForm('remove'); mailBox.querySelector('input').focus(); } }, 'Убрать');
+  // Without a confirmed address there is nothing to go back to: then «Убрать» is the way out.
+  const keep = h('button.btn', { type: 'button', onclick: guard(() => mailCall('DELETE', '', { pending: true })) }, 'Отменить замену');
+  const resend = h('button.btn', { type: 'button', onclick: guard(async () => { resend.disabled = true; try { await api('POST', '/api/me/mail/send'); toast('Новый код отправлен'); } finally { resend.disabled = false; checkMail(); } }) }, 'Отправить код ещё раз');
+  mailBox.replaceChildren(...[
+    mailNote,
+    m.mail && h('div', {}, m.mail, h('span.is-ok', {}, ' — подтверждена')),
+    !m.mail && !m.pending && h('div', {}, 'Почта не указана'),
+    m.mail ? note('Если забудете пароль, сюда придёт код для нового.') : note('Без подтверждённой почты восстановить забытый пароль невозможно.'),
+    S.mailForm === 'set' ? once((f) => mailCall('PUT', '', { mail: f.mail.trim(), password: f.password }),
+      h('div.field', {}, h('label', {}, m.mail ? 'Новая почта' : 'Почта'), h('input.input', { name: 'mail', type: 'email', required: true, maxLength: 254, autocomplete: 'email', 'aria-label': 'Почта' })),
+      password, h('div.acts', {}, h('button.btn.primary', {}, 'Отправить код'), cancel))
+    : S.mailForm === 'remove' ? once((f) => mailCall('DELETE', '', { password: f.password }),
+      note(`Убрать ${[m.mail, m.pending].filter(Boolean).join(' и ')}? Без почты восстановить забытый пароль будет невозможно.`), password, h('div.acts', {}, h('button.btn.danger', {}, 'Убрать почту'), cancel))
+    : m.pending ? [m.mail && h('div.acts', { style: 'margin-bottom:14px' }, remove), once(async (f) => { await mailCall('POST', '/confirm', { code: f.code }); toast('Почта подтверждена'); },
+      h('div', {}, m.pending, h('span.muted', {}, ' — не подтверждена')), note(`Введите код из письма. ${spam(', верно ли написан адрес, и')}`),
+      h('div.field', {}, codeInput()), h('div.acts', {}, h('button.btn.primary', {}, 'Подтвердить'), resend, edit('Изменить'), m.mail ? keep : remove))]
+    : h('div.acts', {}, edit(m.mail ? 'Изменить' : 'Указать почту'), m.mail && remove),
+  ].flat().filter(Boolean));
+}
+const openSettings = () => { S.settings = true; mailForm(''); render(); if (session.user) checkMail(); };
+const closeSettings = () => { S.settings = false; mailForm(''); render(); };
+
+const profile = (me) => [
+  h('h2', {}, 'Профиль'),
+  h('div.profile', {}, avatar(me, 'big'), h('div', {}, h('b', {}, nickOf(me)),
+    // An older server sends no `ava` and stores no pictures.
+    me.ava !== undefined && h('div.acts', {},
+      h('button.btn', { disabled: S.savingAva, onclick: () => picker.click() }, S.savingAva ? 'Сохраняю…' : 'Выбрать картинку'),
+      me.ava && h('button.btn.danger', { disabled: S.savingAva, onclick: () => saveAva(null) }, 'Убрать')))),
+  formerName(me) && h('p.muted', { style: 'font-size:12px' }, `Ник ${formerName(me)} остался у аккаунта, который создан раньше, поэтому к вашему добавлены цифры.`),
+  mailBox,
+];
+
 function settingsModal() {
   const fps = localStorage.fps ?? '';
-  const close = () => { S.settings = false; render(); };
-  return h('div.modal', { onclick: (e) => e.target === e.currentTarget && close() }, h('div.panel', { role: 'dialog', 'aria-label': 'Настройки' },
+  return h('div.modal', { onclick: (e) => e.target === e.currentTarget && closeSettings() }, h('div.panel', { role: 'dialog', 'aria-label': 'Настройки' },
     h('h1', {}, 'Настройки'),
+    session.user && profile(session.user),
     h('h2', {}, 'Частота кадров аватара друга'),
     h('div.seg', {}, [['', 'Как у друга'], ['30', '30 FPS'], ['60', '60 FPS']].map(([n, label]) => h('button', { class: fps === n ? 'on' : '', onclick: () => { if (n) localStorage.fps = n; else localStorage.removeItem('fps'); render(); } }, label))),
     h('p.muted', { style: 'font-size:12px' }, 'Меняется сразу. 60 FPS плавнее, но сильнее нагружает видеокарту.'),
@@ -520,7 +686,7 @@ function settingsModal() {
     isTauri() && h('div', { style: 'display:flex;gap:12px;align-items:center' }, S.version, !S.update && updateButton()),
     updateBar(),
     h('p.muted', { style: 'font-size:12px' }, 'Закрытие главного окна сворачивает приложение в трей: эфир и окно друга продолжают работать.'),
-    h('div', { style: 'display:flex;gap:8px;margin-top:20px' }, session.token ? h('button.btn.danger', { onclick: () => { S.settings = false; logout(); } }, 'Выйти из аккаунта') : h('button.btn', { onclick: () => { S.settings = false; logout(); } }, 'Войти или зарегистрироваться'), h('button.btn.primary', { style: 'margin-left:auto', onclick: close }, 'Готово'))));
+    h('div', { style: 'display:flex;gap:8px;margin-top:20px' }, session.token ? h('button.btn.danger', { onclick: () => { S.settings = false; logout(); } }, 'Выйти из аккаунта') : h('button.btn', { onclick: () => { S.settings = false; logout(); } }, 'Войти или зарегистрироваться'), h('button.btn.primary', { style: 'margin-left:auto', onclick: closeSettings }, 'Готово'))));
 }
 
 const offline = () => !session.token && localStorage.offline === '1';
@@ -533,7 +699,7 @@ function render() {
   const me = session.user ?? { tag: 'Без входа#' };
   const main = h('main.main', {},
     updateBar(),
-    S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${S.watching.tag}`),
+    S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${nickOf(S.watching)}`),
       h('button.btn', { onclick: () => emitTo('overlay', 'overlay-toggle-lock') }, 'Закрепить / переместить'),
       h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { emitTo('overlay', 'overlay-toggle-top'); setTimeout(render, 150); } },
         localStorage.overlayOnTop !== '0' ? 'Поверх окон: вкл' : 'Поверх окон: выкл'),
@@ -550,10 +716,10 @@ function render() {
       !offline() && nav('library', 'Библиотека'),
       !offline() && nav('stream', 'Эфир', S.stream.on ? h('span.dot', { class: S.stream.state === 'live' ? 'live' : 'warn' }) : null),
       nav('tracking', 'Трекинг', FL.state.mode !== 'off' ? h('span.dot.ok') : null),
-      h('div.me', {}, avatar(me.tag, 'online'),
-        h('div.tag', { style: 'flex:1;min-width:0' }, tagEl(me.tag)),
-        session.user && h('button', { title: 'Скопировать тег', 'aria-label': 'Скопировать тег', onclick: () => navigator.clipboard.writeText(me.tag).then(() => toast('Тег скопирован'), () => toast('Не удалось скопировать', { error: true })) }, '⧉'),
-        h('button', { title: 'Настройки', 'aria-label': 'Настройки', onclick: () => { S.settings = true; render(); } }, '⚙'))),
+      h('div.me', {}, session.user ? h('button.self', { title: 'Профиль', 'aria-label': 'Профиль', onclick: openSettings }, avatar(me, 'online')) : avatar(me, 'online'),
+        h('div.nick', { style: 'flex:1;min-width:0', title: nickOf(me) }, nickOf(me)),
+        session.user && h('button', { title: 'Скопировать ник', 'aria-label': 'Скопировать ник', onclick: () => navigator.clipboard.writeText(loginOf(me)).then(() => toast('Ник скопирован'), () => toast('Не удалось скопировать', { error: true })) }, '⧉'),
+        h('button', { title: 'Настройки', 'aria-label': 'Настройки', onclick: openSettings }, '⚙'))),
     main,
     S.settings && settingsModal()));
   app.querySelector('.main').scrollTop = scroll;
@@ -561,7 +727,7 @@ function render() {
   if (again) { again.focus(); try { again.setSelectionRange(...caret); } catch {} }
 }
 addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && S.settings) { S.settings = false; render(); }
+  if (e.key === 'Escape' && S.settings) closeSettings();
   if (e.key === 'F5' || (e.ctrlKey && e.code === 'KeyR')) e.preventDefault(); // a reload would cut off the camera and the stream
 });
 // The page menu offers a reload too; text fields keep theirs for copy and paste.

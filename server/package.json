@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "test": "node test.mjs"
+    "test": "node mail.test.mjs && node test.mjs"
   },
   "engines": { "node": ">=22.13" },
   "dependencies": {
