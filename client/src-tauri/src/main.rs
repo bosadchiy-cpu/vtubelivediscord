@@ -233,14 +233,14 @@ fn main() {
         .setup(|app| {
             #[cfg(windows)]
             on_top::install();
-            let show = MenuItem::with_id(app, "show", "Открыть Avatar Link", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Открыть Vtubster", true, None::<&str>)?;
             let lock = MenuItem::with_id(app, "lock", "Закрепить / переместить аватар", true, None::<&str>)?;
             let top = MenuItem::with_id(app, "top", "Аватар поверх окон: вкл / выкл", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &lock, &top, &quit])?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("Avatar Link")
+                .tooltip("Vtubster")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
@@ -281,7 +281,7 @@ fn main() {
             _ => {}
         })
         .run(tauri::generate_context!())
-        .expect("failed to run Avatar Link");
+        .expect("failed to run Vtubster");
 }
 
 #[cfg(test)]

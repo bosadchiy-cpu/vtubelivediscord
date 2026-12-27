@@ -29,7 +29,7 @@ test('the avatar is a mirror picture, «Лево ↔ право» makes it anato
   const rest = restPose(true);
   for (const mapV3 of [false, true]) for (const invertX of [false, true]) {
     FL.prefs.invertX = invertX;
-    const out = track({ mapV3, invertX });
+    const out = track({ mapV3, invertX, body: false });
     out.blends.WinkLeft = 1; // a manual pose
     out.bones = HAND_BONES.map((n) => [n, n === 'LeftUpperArm' ? [0.1, 0.2, 0.3, 0.9] : rest[n]]);
     sent.length = 0;

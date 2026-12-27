@@ -74,7 +74,7 @@ function renderAuth(mode = 'login', error = '', typed = {}) {
     h('p.muted', { style: 'font-size:12px;text-align:center;margin:6px 0 0' }, 'Камера, превью и вывод в VSeeFace без аккаунта. Друзьям и эфиру нужен вход.'),
   );
   app.replaceChildren(h('div.auth', {}, h('div.auth-card', {},
-    h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Avatar Link'),
+    h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Vtubster'),
     h('div.tabs', { role: 'tablist' },
       h('button', { type: 'button', class: !isReg ? 'on' : '', onclick: () => renderAuth('login') }, 'Вход'),
       h('button', { type: 'button', class: isReg ? 'on' : '', onclick: () => renderAuth('register') }, 'Регистрация')),
@@ -155,7 +155,7 @@ async function openOverlay(f) {
   if (!localStorage.overlayGeom) localStorage.overlayLocked = '0'; // first time: let them place it
   const w = new WebviewWindow('overlay', {
     url: `overlay.html?id=${f.id}&name=${encodeURIComponent(f.tag)}`,
-    title: `Avatar Link — ${f.tag}`,
+    title: `Vtubster — ${f.tag}`,
     transparent: true, decorations: false, alwaysOnTop: localStorage.overlayOnTop !== '0', skipTaskbar: true, shadow: false, minimizable: false,
     resizable: true, focus: false, width: g.w, height: g.h, x: g.x, y: g.y,
   });
@@ -389,7 +389,7 @@ function pageStream() {
       h('label', { class: 'field' }, h('span.muted', {}, 'Порт VMC'), port))
     : h('div.source', {}, h('div', {}, h('b', {}, 'Источник: VTube Studio'),
         h('ol', {}, h('li', {}, 'В VTube Studio: ', h('b', {}, 'Настройки → Start API'), ' (порт 8001)'),
-          h('li', {}, 'При первом запуске нажмите ', h('b', {}, 'Allow'), ' в окне VTube Studio'),
+          h('li', {}, 'При первом запуске нажмите ', h('b', {}, 'Allow'), ' в окне VTube Studio: там программа названа прежним именем, Avatar Link'),
           h('li', {}, 'В VTube Studio должна быть загружена та же модель'))));
   const [dot, fixed] = STATUS[st.state] ?? ['', ''];
   return [
@@ -491,7 +491,7 @@ const installUpdate = async () => {
   FL.stop(); // the camera needs a moment to get its automatic exposure back
   await new Promise((r) => setTimeout(r, 500));
   try { await u.install(); } catch (err) {
-    toast(`Обновление не установилось: ${err?.message || err}. Разрешите Avatar Link в антивирусе, перезагрузите компьютер и попробуйте ещё раз`, { error: true });
+    toast(`Обновление не установилось: ${err?.message || err}. Разрешите Vtubster в антивирусе, перезагрузите компьютер и попробуйте ещё раз`, { error: true });
     for (const w of await getAllWebviewWindows()) w.show(); // the updater hides them all before it starts the installer
   }
 };
@@ -545,7 +545,7 @@ function render() {
   const caret = key && [a.selectionStart, a.selectionEnd];
   app.replaceChildren(h('div.shell', {},
     h('aside.side', {},
-      h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Avatar Link'),
+      h('div.logo', {}, h('img', { src: '/logo.svg', alt: '' }), 'Vtubster'),
       !offline() && nav('friends', 'Друзья', incoming ? h('span.count', {}, incoming) : null),
       !offline() && nav('library', 'Библиотека'),
       !offline() && nav('stream', 'Эфир', S.stream.on ? h('span.dot', { class: S.stream.state === 'live' ? 'live' : 'warn' }) : null),

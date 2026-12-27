@@ -18,8 +18,8 @@ const { version, productName } = JSON.parse(readFileSync(join(root, 'src-tauri/t
 const target = process.env.CARGO_TARGET_DIR || join(root, 'src-tauri/target');
 execSync('npx tauri build', { cwd: root, stdio: 'inherit', env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: readFileSync(key, 'utf8').trim(), TAURI_SIGNING_PRIVATE_KEY_PASSWORD: process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' } });
 
-const built = join(target, 'release/bundle/nsis', `${productName}_${version}_x64-setup.exe`);
-const out = join(root, '../release'), name = `AvatarLink_${version}_x64-setup.exe`;
+const out = join(root, '../release'), name = `${productName}_${version}_x64-setup.exe`;
+const built = join(target, 'release/bundle/nsis', name);
 mkdirSync(out, { recursive: true });
 copyFileSync(built, join(out, name));
 writeFileSync(join(out, 'latest.json'), JSON.stringify({
@@ -28,4 +28,4 @@ writeFileSync(join(out, 'latest.json'), JSON.stringify({
 }, null, 2));
 writeFileSync(join(out, 'notes.md'), notes);
 console.log(`Готово: release/${name} и release/latest.json. Публикация (оба файла обязательны):
-gh release create v${version} "release/${name}" release/latest.json --title "Avatar Link ${version}" --notes-file release/notes.md`);
+gh release create v${version} "release/${name}" release/latest.json --title "${productName} ${version}" --notes-file release/notes.md`);

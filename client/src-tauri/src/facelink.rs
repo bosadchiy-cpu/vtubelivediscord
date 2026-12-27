@@ -15,7 +15,8 @@ pub struct Frame {
     blends: Vec<(String, f32)>,
     arms: bool,
     reverse_arms: bool,
-    /// Webcam hand tracking: local rotations [x, y, z, w] in Avatar Link's convention (see hands.js).
+    /// Webcam hand and torso tracking: local rotations [x, y, z, w] in Avatar Link's convention (see hands.js).
+    /// With the torso, the neck and the head are here too, as they make up for its turn.
     #[serde(default)]
     bones: Vec<(String, [f32; 4])>,
 }
@@ -58,8 +59,10 @@ pub fn packets(f: &Frame, time: f32, full: bool) -> Vec<Vec<u8>> {
             ));
         }
     }
-    m.push(bone("Neck", [0.0, 0.114615, 0.033396], quat(f.angles, 0.21)));
-    m.push(bone("Head", [0.0, 0.072209, -0.009307], quat(f.angles, 0.79)));
+    if !f.bones.iter().any(|(n, _)| n == "Head") {
+        m.push(bone("Neck", [0.0, 0.114615, 0.033396], quat(f.angles, 0.21)));
+        m.push(bone("Head", [0.0, 0.072209, -0.009307], quat(f.angles, 0.79)));
+    }
     // VSeeFace takes arm rotations mirrored in X compared with Avatar Link (same rule as the fixed arm
     // pose above, including the «reverse arms» switch).
     let mirror = !full && !f.reverse_arms;
@@ -167,6 +170,20 @@ mod tests {
             let got: Vec<f32> = idx.args[4..].iter().map(|a| if let OscType::Float(v) = a { *v } else { panic!() }).collect();
             assert_eq!(got, want.to_vec());
         }
+    }
+
+    #[test]
+    fn a_torso_brings_its_own_neck_and_head() {
+        let q = [0.1f32, 0.2, 0.3, (1.0f32 - 0.14).sqrt()];
+        let names = ["Spine", "Chest", "UpperChest", "Neck", "Head", "LeftUpperArm", "RightUpperArm"];
+        let f = Frame { angles: [0.3; 3], blends: vec![], arms: true, reverse_arms: false, bones: names.map(|n| (n.to_string(), q)).to_vec() };
+        let mut list = Vec::new();
+        for p in packets(&f, 0.0, true) {
+            flatten(decode_udp(&p).unwrap().1, &mut list);
+        }
+        let bones: Vec<_> = list.iter().filter(|m| m.addr == "/VMC/Ext/Bone/Pos").collect();
+        assert_eq!(bones.iter().map(|m| m.args[0].clone()).collect::<Vec<_>>(), names.map(|n| OscType::String(n.into())));
+        assert!(bones.iter().all(|m| m.args[4..] == q.map(OscType::Float)));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 // Built-in webcam tracking (Face Link). The camera image never leaves this process: frames go to the
-// worker, and only head angles + expression weights reach Rust, which sends them as VMC over loopback UDP.
+// worker, and only bone rotations + expression weights reach Rust, which sends them as VMC over loopback UDP.
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { defaults } from './motion.js';
+import { qinv, qmul, qslerp, restPose } from './hands.js';
 
 export const VSF_PORT = 39540;
 export const linkPort = () => +localStorage.vmcPort || 39539;
@@ -140,7 +141,7 @@ export function targets() {
   if (prefs.toLink) out.push([linkPort(), true]);
   if (prefs.toVsf) out.push([VSF_PORT, false]);
   if (prefs.toLink && prefs.toVsf && linkPort() === VSF_PORT)
-    return { error: `Порт приёма Avatar Link совпадает с портом VSeeFace (${VSF_PORT}). Смените его на странице «Эфир».` };
+    return { error: `Порт приёма Vtubster совпадает с портом VSeeFace (${VSF_PORT}). Смените его на странице «Эфир».` };
   return { list: out };
 }
 
@@ -155,13 +156,29 @@ function mirror(out) {
     bones: out.bones?.map(([n]) => { const [x, y, z, w] = bones[otherSide(n)]; return [n, [x, -y, -z, w]]; }),
   };
 }
+// Few models lack an upper chest, and nobody tells us: its share is small, so that the head turns at most 3 degrees too far there.
+const TORSO = { Spine: 0.45, Chest: 0.4, UpperChest: 0.15 };
+/** The torso turns by out.body. The neck, the head and raised arms take that back and point where they did; hanging arms go along. */
+function withBody(out) {
+  if (!out.body) return out;
+  const torso = Object.entries(TORSO).map(([n, share]) => [n, quat(out.body, share)]);
+  const back = qinv(torso.map((b) => b[1]).reduce((a, b) => qmul(a, b)));
+  const takeBack = (q, share) => qmul(qslerp([0, 0, 0, 1], back, share), q);
+  const neck = quat(out.angles, 0.21), turned = takeBack(neck, 0.5);
+  const head = qmul(qinv(turned), takeBack(qmul(neck, quat(out.angles, 0.79)), 1));
+  const rest = restPose(out.arms), arms = out.bones ?? ['LeftUpperArm', 'RightUpperArm'].map((n) => [n, rest[n]]), now = Object.fromEntries(arms);
+  const away = (n) => (now[n] ? 2 * Math.acos(Math.min(1, Math.abs(now[n].reduce((sum, x, i) => sum + x * rest[n][i], 0)))) : 0);
+  const raised = (side) => Math.min(1, (away(side + 'UpperArm') + away(side + 'LowerArm')) / 0.6);
+  return { ...out, bones: [...torso, ['Neck', turned], ['Head', head],
+    ...arms.map(([n, q]) => [n, n.endsWith('UpperArm') ? takeBack(q, raised(n.replace('UpperArm', ''))) : q])] };
+}
 function onOut(out, time) {
-  const avatar = prefs.invertX ? out : mirror(out);
+  const avatar = withBody(prefs.invertX ? out : mirror(out));
   emit({ frame: avatar });
   const t = targets();
   if (t.error && state.error !== t.error) { state.error = t.error; emit({ status: true }); }
   if (t.error || !t.list.length || !isTauri()) return;
-  // VSeeFace gets the sides as tracked.
+  // VSeeFace gets the sides as tracked, and no torso.
   Promise.all(t.list.map(([port, full]) => {
     const f = full ? avatar : out;
     return invoke('vmc_send', { frame: { angles: f.angles, blends: Object.entries(f.blends), arms: f.arms, reverseArms: f.reverseArms, bones: f.bones || [] }, time, targets: [[port, full]] });
@@ -491,17 +508,20 @@ function quat([pitch, yaw, roll], gain) {
   const [a, b, c] = [x, y, z].map(Math.cos), [r, s, t] = [x, y, z].map(Math.sin);
   return [r * b * c + a * s * t, a * s * c - r * b * t, a * b * t - r * s * c, a * b * c + r * s * t];
 }
-/** Bones of a preview frame: tracked hands replace the fixed arm pose. */
-export const previewBones = (out) => (out.bones?.length ? ['Neck', 'Head', ...out.bones.map((b) => b[0])] : ['LeftUpperArm', 'RightUpperArm', 'Neck', 'Head']);
+/** Bones of a preview frame: tracked hands replace the fixed arm pose, a tracked torso brings all it needs. */
+function pose(out) {
+  if (out.bones?.some((b) => b[0] === 'Head')) return out.bones;
+  const arm = (dir) => (out.arms ? [0, 0, dir * Math.sin(0.63), Math.cos(0.63)] : [0, 0, 0, 1]);
+  const head = [['Neck', quat(out.angles, 0.21)], ['Head', quat(out.angles, 0.79)]];
+  return out.bones?.length ? [...head, ...out.bones] : [['LeftUpperArm', arm(1)], ['RightUpperArm', arm(-1)], ...head];
+}
+export const previewBones = (out) => pose(out).map((b) => b[0]);
 export function previewSchema(names, bones = ['LeftUpperArm', 'RightUpperArm', 'Neck', 'Head']) {
   return { v: 1, bones, blends: names };
 }
 export function previewFrame(out) {
   const blends = Object.values(out.blends);
-  const arm = (dir) => (out.arms ? [0, 0, dir * Math.sin(0.63), Math.cos(0.63)] : [0, 0, 0, 1]);
-  const quats = out.bones?.length
-    ? [quat(out.angles, 0.21), quat(out.angles, 0.79), ...out.bones.map((b) => b[1])]
-    : [arm(1), arm(-1), quat(out.angles, 0.21), quat(out.angles, 0.79)];
+  const quats = pose(out).map((b) => b[1]);
   const buf = new ArrayBuffer(14 + quats.length * 8 + blends.length), d = new DataView(buf);
   d.setUint8(0, 1); d.setUint8(1, 1); // hips position stays 0 = keep the model's own rest height
   let o = 14;

@@ -10,7 +10,8 @@ export const poses =
 // closed eyes on any model, with YawnLive adding the long mouth, chin and brows on models that have it.
 export const buttons = [...poses, 'Yawn'];
 const axes = ['pitch', 'yaw', 'roll'];
-const keys = [...axes, ...channels],
+const place = ['moveX', 'moveZ']; // cm, where the head is: to the person's left, towards the camera
+const keys = [...axes, ...place, ...channels],
   clamp = (x, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, x));
 const scale = (v, a, b) => clamp((v - a) / (b - a));
 // How far a clear, natural movement moves a MediaPipe score above the calibrated neutral. Webcam
@@ -26,7 +27,7 @@ export const PEAK = {
 const SPEECH = /^Mouth(Funnel|Pucker|UpperUp|LowerDown|Close|Press|Roll)/;
 // How long the way to a new tracker sample takes, in sample intervals: the head and the gaze must glide,
 // expressions must stay as quick as they were, syllables and blinks are over within a sample or two.
-const glide = (k) => (axes.includes(k) || k.startsWith('EyeLook') ? 1.25 : k === 'JawOpen' || SPEECH.test(k) ? 0.25 : 0.5);
+const glide = (k) => (axes.includes(k) || place.includes(k) || k.startsWith('EyeLook') ? 1.25 : k === 'JawOpen' || SPEECH.test(k) ? 0.25 : 0.5);
 const MUTED = -115; // dBFS; a muted or gated microphone sends zeros (-120), a quiet room after noise suppression about -98
 const basePeak = (k) => PEAK[k] ?? PEAK[k.replace(/(Left|Right|Upper|Lower)$/, '')];
 export const ranged = channels.filter((k) => basePeak(k));
@@ -61,6 +62,7 @@ export const defaults = {
   arms: true,
   reverseArms: false,
   hands: false, // webcam hand and finger tracking
+  body: true, // the torso follows the head
   voice: false, // speech opening of the mouth from the microphone instead of the camera
   range: null, // { channel: peak } measured by «Мой диапазон»
 };
@@ -82,7 +84,9 @@ export function normalize(frame) {
     out[k] = Number.isFinite(frame[k])
       ? axes.includes(k)
         ? clamp(frame[k], -Math.PI, Math.PI)
-        : clamp(frame[k])
+        : place.includes(k)
+          ? clamp(frame[k], -500, 500)
+          : clamp(frame[k])
       : 0;
   return out;
 }
@@ -142,6 +146,12 @@ export class Motion {
     const cur = normalize(frame);
     if (!cur) return false;
     const gap = Math.min(now - this.at, 500), since = Math.min(this.last ?? now, now), from = {};
+    if (now - this.at > 5000) { // new here, or away for longer: perhaps in another seat now
+      this.seats = [];
+      this.home = null;
+      this.seatAt = -Infinity;
+      for (const k of place) this.zero[k] = cur[k];
+    }
     // The gaze of closing lids is garbage: keep the last good one.
     this.shut = ['EyeBlinkLeft', 'EyeBlinkRight'].some((k) => cur[k] - (this.zero[k] ?? 0) > 0.42 * Math.max(0.45, 1 - (this.zero[k] ?? 0)));
     if (this.shut && !this.frames)
@@ -172,6 +182,7 @@ export class Motion {
           this.noise.JawOpen = 0.02;
         }
         this.jawCal = this.jawLow = this.zero.JawOpen;
+        this.seats = Array(120).fill((this.seat = this.home = { moveX: this.zero.moveX, moveZ: this.zero.moveZ }));
         this.frames = null;
       }
     } else if (this.jawCal > 0.1) {
@@ -181,7 +192,26 @@ export class Motion {
       this.jawLow += d < 0 ? d * -Math.expm1(-gap / 400) : Math.min(d, (0.02 * gap) / 1000);
       this.zero.JawOpen = Math.min(this.jawCal, this.jawLow + 0.03);
     }
+    if (!this.frames) this.settle(cur, now, gap);
     return true;
+  }
+  /** The neutral place of the head: the calibrated one, until the head has spent most of the last two minutes elsewhere
+   *  (one place per second, the median counts), so a lean changes nothing and a new seat is taken over in about a minute.
+   *  Whoever comes back to the old place after a longer lean is upright again at once. */
+  settle(cur, now, gap) {
+    const median = () => Object.fromEntries(place.map((k) => [k, this.seats.map((s) => s[k]).sort((a, b) => a - b)[this.seats.length >> 1]]));
+    const from = (p) => Math.hypot(...place.map((k) => cur[k] - p[k]));
+    if (now - this.seatAt >= 1000) {
+      this.seatAt = now;
+      if (this.seats.push(cur) > 120) this.seats.shift();
+      if (!this.home && this.seats.length === 10) this.seats = Array(120).fill((this.home = median())); // no calibration: the first 10 s
+      this.seat = median();
+    }
+    if (this.home && from(this.home) < from(this.zero) / 2) {
+      this.seats.fill((this.seat = this.home));
+      this.seatAt = now;
+    }
+    for (const k of place) this.zero[k] += (this.seat[k] - this.zero[k]) * -Math.expm1(-gap / (this.seat === this.home ? 300 : 1500));
   }
   /** The tracker gives 10-30 uneven samples per second and tick() runs at 30-60, so a value moves from what the
    *  last tick showed to the new sample over about the usual time between samples instead of jumping. */
@@ -204,7 +234,9 @@ export class Motion {
         ? 0
         : axes.includes(k)
           ? clamp(Math.atan2(Math.sin(x), Math.cos(x)), -0.92, 0.92)
-          : clamp(x / Math.max(0.45, 1 - z));
+          : place.includes(k)
+            ? x
+            : clamp(x / Math.max(0.45, 1 - z));
     }
     const gain = cfg.smooth / 100;
     // Stretch each expressive channel over its range. Below the dead zone (camera noise measured at
@@ -432,8 +464,18 @@ export class Motion {
         0.033 + 0.112 * gain,
       ),
     );
+    // The torso, in the same angles: it leans to where the head moved (about 50 cm above the hips) with soft limits,
+    // turns by a share of the head's turn, and is slower than the head.
+    if (cfg.body) this.body = true; // from then on in every frame: switched off, it straightens up
+    const lean = (cm, max) => max * Math.tanh(cm / 50 / max), follow = cfg.body ? cfg.head / 100 : 0;
+    const body = this.body && [
+      ['bodyPitch', -lean(v.moveZ, v.moveZ > 0 ? 0.2 : 0.14)],
+      ['bodyYaw', v.yaw * 0.3 * signs[1]],
+      ['bodyRoll', lean(v.moveX, 0.24) * signs[1]],
+    ].map(([k, x]) => filter(k, x * follow, 0.1 + 0.25 * gain));
     return {
       angles,
+      ...(body && { body }),
       blends: result,
       arms: cfg.arms,
       reverseArms: cfg.reverseArms,

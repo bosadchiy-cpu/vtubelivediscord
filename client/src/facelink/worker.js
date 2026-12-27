@@ -53,6 +53,7 @@ function pace(o = {}) {
 const neutral = (now) => {
   const z = new Motion();
   z.options = motion.options;
+  z.body = motion.body;
   return withBones(z.tick(now), now, false);
 };
 function ensureHands() {
@@ -149,6 +150,7 @@ function tick() {
         pitch: 0.11 * Math.sin(s * 3),
         roll: 0.12 * Math.sin(s * 2),
         yaw: 0.43 * Math.sin(s * 1.5),
+        moveX: -8 * Math.sin(s * 2),
         EyeLookOutLeft: bell(0.65, 0.29), EyeLookInRight: bell(0.65, 0.29),
         EyeLookInLeft: bell(1.46, 0.29), EyeLookOutRight: bell(1.46, 0.29),
         EyeLookUpLeft: bell(2.38, 0.26), EyeLookUpRight: bell(2.38, 0.26),
@@ -221,11 +223,13 @@ function detect(image) {
     const r = tracker.detectForVideo(image, previous),
       mat = r.facialTransformationMatrixes?.[0]?.data;
     if (mat && r.faceBlendshapes?.length) {
-      // Euler angles in YXZ order; only scalar weights, head angles and hand points leave this function.
+      // Euler angles in YXZ order; only scalar weights, head angles and place, and hand points leave this function.
       const frame = {
         pitch: Math.asin(-Math.min(1, Math.max(-1, mat[9]))),
         yaw: Math.atan2(mat[8], mat[10]),
         roll: Math.atan2(mat[1], mat[5]),
+        moveX: mat[12],
+        moveZ: mat[14],
       };
       for (const { categoryName: k, score } of r.faceBlendshapes[0].categories)
         if (k !== '_neutral') frame[k[0].toUpperCase() + k.slice(1)] = score;

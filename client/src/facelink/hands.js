@@ -31,7 +31,7 @@ export const qmul = (a, b) => [
   a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
   a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
 ];
-const qinv = (q) => [-q[0], -q[1], -q[2], q[3]];
+export const qinv = (q) => [-q[0], -q[1], -q[2], q[3]];
 const qaxis = (axis, a) => { const s = Math.sin(a / 2); return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(a / 2)]; };
 export const qrot = (q, v) => { const p = qmul(qmul(q, [v[0], v[1], v[2], 0]), qinv(q)); return [p[0], p[1], p[2]]; };
 const qnorm = (q) => { const l = Math.hypot(...q) || 1; return q.map((x) => x / l); };

@@ -119,9 +119,11 @@ export async function createVrm(canvas, bytes, maxTexture) {
       for (const b of bones) if (b.eye && b.node) b.node.quaternion.identity();
       for (const n of eyeNodes) n.scale.setScalar(1);
       for (const k of gazeKeys) values[k] = 0;
+      const before = bones;
       route = gazeRoute(s.bones ?? [], s.blends ?? [], complete, canApply);
       ver = s.v;
       bones = (s.bones ?? []).map((n) => ({ eye: /^(left|right)eye$/i.test(n), node: vrm.humanoid.getNormalizedBoneNode(boneName(n)), target: new THREE.Quaternion() }));
+      for (const b of before) if (b.node && !bones.some((n) => n.node === b.node)) b.node.quaternion.identity(); // nobody moves it any more
       hips = vrm.humanoid.getNormalizedBoneNode('hips');
       blends = (s.blends ?? []).map((n) => ({
         name: isGaze(n) && route !== 'shapes' ? null : resolve(n),

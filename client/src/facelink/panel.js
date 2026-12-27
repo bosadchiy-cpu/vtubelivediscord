@@ -22,7 +22,7 @@ const SLIDERS = [
   ['head', 'Движение головы', 100, ''],
   ['eyes', 'Движение глаз', 100, ''],
 ];
-const FLAGS = [['hands', 'Трекинг рук и пальцев (веб-камера)'], ['invertX', 'Лево ↔ право наоборот (голова, глаза, мимика, руки)'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
+const FLAGS = [['hands', 'Трекинг рук и пальцев (веб-камера)'], ['body', 'Трекинг корпуса по голове (веб-камера)'], ['invertX', 'Лево ↔ право наоборот (голова, корпус, глаза, мимика, руки)'], ['invertY', 'Кивок ↕ наоборот'], ['invertZ', 'Наклон наоборот'], ['arms', 'Опустить руки аватара'], ['reverseArms', 'Развернуть руки в VSeeFace, если они подняты']];
 const TITLES = { SoftSmileLive: 'Лёгкая улыбка', LaughLive: 'Смех', CuriousLive: 'Интерес', IrritatedLive: 'Раздражение', GloatingLive: 'Злорадство', SuspiciousLive: 'Подозрение', DisapprovalLive: 'Неодобрение', PoutLive: 'Обида', SmirkLiveLeft: 'Ухмылка', SmirkLiveRight: 'Ухмылка', SkepticalLiveLeft: 'Недоверие', SkepticalLiveRight: 'Недоверие', SoftSmile: 'Лёгкая улыбка', Smirk: 'Ухмылка', Curious: 'Интерес', Skeptical: 'Недоверие', Pout: 'Обида', Shy: 'Смущение', Sleepy: 'Сонливость', Peaceful: 'Покой', Panic: 'Испуг', Laugh: 'Смех', WinkLeft: 'Подмигнуть левым', WinkRight: 'Подмигнуть правым', Extra: 'Зажмуриться', JoyFull: 'Радость', AngryFull: 'Злость', SurprisedFull: 'Удивление', FunFull: 'Веселье', SorrowFull: 'Грусть', Yawn: 'Зевок' };
 const EMOTIONS = [
   ['soft', 'Лёгкая улыбка', 'слабая улыбка'], ['joy', 'Радость', 'улыбка + щёки + прищур'], ['laugh', 'Смех', 'радость + открытый рот'],
@@ -96,7 +96,11 @@ function broken(rev, why) {
 }
 // A window in the tray or minimised still counts as visible for the page (document.hidden stays false).
 let shown = true;
-if (isTauri()) setInterval(async () => { const w = getCurrentWindow(); shown = await w.isVisible() && !(await w.isMinimized()); }, 1000);
+if (isTauri()) setInterval(async () => {
+  const w = getCurrentWindow(), was = shown;
+  shown = await w.isVisible() && !(await w.isMinimized());
+  if (shown && !was && root?.isConnected) refresh(); // what was left out meanwhile
+}, 1000);
 function drawPreview(out) {
   const r = preview.r;
   if (!r || !ui.preview.isConnected || !shown) return;
@@ -130,8 +134,8 @@ function targetsHelp() {
   const p = FL.prefs, port = FL.linkPort();
   if (!p.toLink && !p.toVsf) return 'Вывод выключен: аватар двигается только в превью.';
   const lines = [];
-  if (p.toLink) lines.push(session.token ? `Avatar Link получает мимику сам (порт ${port}). Эфир запускается отдельно на странице «Эфир».` : `Avatar Link получает мимику сам (порт ${port}). Чтобы показывать аватар друзьям, войдите в аккаунт: эфир запускается на странице «Эфир».`);
-  if (p.toVsf) lines.push(`VSeeFace: Settings → General settings → OSC/VMC → VMC receiver, порт ${FL.VSF_PORT}. Камеру в VSeeFace не выбирайте — её использует Avatar Link.`);
+  if (p.toLink) lines.push(session.token ? `Vtubster получает мимику сам (порт ${port}). Эфир запускается отдельно на странице «Эфир».` : `Vtubster получает мимику сам (порт ${port}). Чтобы показывать аватар друзьям, войдите в аккаунт: эфир запускается на странице «Эфир».`);
+  if (p.toVsf) lines.push(`VSeeFace: Settings → General settings → OSC/VMC → VMC receiver, порт ${FL.VSF_PORT}. Камеру в VSeeFace не выбирайте — её использует Vtubster.`);
   if (p.toLink && p.toVsf) lines.push(`Отправку VMC из VSeeFace (Send data) выключите, иначе на порт ${port} придут два источника.`);
   else if (p.toVsf) lines.push(`Чтобы мимика шла в эфир через VSeeFace, включите в нём Send data на порт ${port}.`);
   return lines.join(' ');
@@ -160,8 +164,9 @@ function refresh() {
   ui.msg.textContent = s.error || s.info || '';
   ui.msg.className = s.error ? 'err' : 'muted';
   ui.help.textContent = targetsHelp();
-  ui.linkLabel.textContent = `Avatar Link · порт ${FL.linkPort()}`;
-  if (!on) { ui.sent.textContent = 'Нет потока'; setMeters(null); }
+  ui.linkLabel.textContent = `Vtubster · порт ${FL.linkPort()}`;
+  if (!on) ui.sent.textContent = 'Нет потока';
+  setMeters(s.ui);
   micInfo();
   fpsInfo();
 }
@@ -171,6 +176,14 @@ function setMeters(u) {
     ui['m' + k].style.width = p;
     ui['v' + k].textContent = p;
   }
+  const sc = u?.scores || {}, top = Math.max(0, ...Object.values(sc));
+  for (const row of ui.map) {
+    const x = sc[row.dataset.k] || 0, p = Math.round(100 * x) + '%';
+    row.querySelector('i').style.width = p;
+    row.querySelector('output').textContent = p;
+    row.classList.toggle('lead', x > 0.05 && x === top);
+  }
+  ui.vautoWeight.textContent = u?.autoPose ? (TITLES[u.autoPose] || u.autoPose) + ' ' + Math.round(100 * u.autoWeight) + '%' : '—';
 }
 
 // The live level, so that a muted or wrong microphone is seen at once.
@@ -184,17 +197,21 @@ function micInfo() {
 
 // ---------- OBS window: the same frames, at the chosen rate ----------
 let obsOpen = false, obsSent = 0;
-async function openObs() {
+// One after another, like the avatar window in main.js: two quick clicks would open two windows with one label.
+let opening = Promise.resolve();
+const openObs = () => { opening = opening.then(showObs).catch((e) => ctx.toast('Не удалось открыть окно: ' + (e?.message || e), { error: true })); };
+async function showObs() {
   if (!isTauri()) return ctx.toast('Окно для OBS работает только в приложении', { error: true });
   const existing = await WebviewWindow.getByLabel('obs');
   if (existing) { await existing.unminimize(); return existing.setFocus(); }
   const m = ctx.selModel();
   const src = preview.local ? 'file=' + encodeURIComponent(preview.local) : m?.kind === 'vrm' ? 'hash=' + m.hash : null;
   if (!src) return ctx.toast('Сначала откройте VRM-модель в превью', { error: true });
+  // The title before 1.7.0: OBS finds a saved source by it, with a new one it may put another window of the program on air.
   const w = new WebviewWindow('obs', { url: 'obs.html?' + src, title: 'Avatar Link — OBS', width: 540, height: 720, resizable: true });
   obsOpen = true;
   w.once('tauri://destroyed', () => { obsOpen = false; });
-  w.once('tauri://error', (e) => { obsOpen = false; ctx.toast('Не удалось открыть окно: ' + e.payload, { error: true }); });
+  await new Promise((resolve, reject) => { w.once('tauri://created', resolve); w.once('tauri://error', (e) => { obsOpen = false; reject(e.payload); }); });
 }
 
 FL.pushRate();
@@ -212,24 +229,18 @@ FL.subscribe((e) => {
     return drawPreview(e.frame);
   }
   if (!root) return;
+  if (e.devices) fillCameras();
+  // Every write composes the page, even in the tray. refresh() catches up when the window or this page is back.
+  if (!shown || !root.isConnected) return;
   if (e.ui) {
     setMeters(e.ui);
     micInfo();
-    const sc = e.ui.scores || {}, top = Math.max(0, ...Object.values(sc));
-    for (const row of ui.map) {
-      const x = sc[row.dataset.k] || 0, p = Math.round(100 * x) + '%';
-      row.querySelector('i').style.width = p;
-      row.querySelector('output').textContent = p;
-      row.classList.toggle('lead', x > 0.05 && x === top);
-    }
-    ui.vautoWeight.textContent = e.ui.autoPose ? (TITLES[e.ui.autoPose] || e.ui.autoPose) + ' ' + Math.round(100 * e.ui.autoWeight) + '%' : '—';
     const t = FL.targets();
     ui.sent.textContent = e.ui.tx ? (t.list?.length ? 'VMC · отправка' : 'Только превью') : 'Пауза';
     const [dot, state, hud] = statusText();
     ui.dot.className = 'dot ' + dot; ui.state.textContent = state; ui.hud.textContent = hud;
     return;
   }
-  if (e.devices) fillCameras();
   if (e.fps != null || e.cam != null) fpsInfo();
   if (e.status) refresh();
 });
@@ -371,11 +382,11 @@ function build() {
             h('span.muted', { style: 'font-size:12px' }, 'Аватар двигается с этой частотой, даже если камера даёт меньше кадров.')), sliders, h('div', { style: 'display:flex;justify-content:space-between;align-items:center' }, h('span.muted', { style: 'font-size:12px' }, 'Меняется сразу, без перезапуска'), reset)),
         h('h2', {}, 'Ориентация'),
         h('div.panel.fl-flags', {}, FLAGS.map(([k, label]) => check(k, label)),
-          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Без «наоборот» аватар повторяет вас как зеркало. В VSeeFace «Лево ↔ право» меняет только голову.')))),
+          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Без «наоборот» аватар повторяет вас как зеркало. В VSeeFace «Лево ↔ право» меняет только голову, а корпус туда не передаётся.')))),
     h('h2', {}, 'Ручные эмоции'),
     h('p.muted', { style: 'font-size:12px;margin-top:-4px' }, 'Плавно сменяют мимику по лицу, пока выбраны. Повторный клик — обратно к лицу. Без ARKit-форм в модели работают Радость, Злость, Грусть, Веселье и Удивление.'),
     ui.poses,
-    h('p.muted', { style: 'font-size:12px;margin-top:18px' }, 'Обработка на этом ПК: в сеть уходят только углы головы и веса мимики, и только когда идёт эфир. Видео и звук не передаются.'));
+    h('p.muted', { style: 'font-size:12px;margin-top:18px' }, 'Обработка на этом ПК: в сеть уходят только повороты головы, корпуса и рук и веса мимики, и только когда идёт эфир. Видео и звук не передаются.'));
 }
 
 export function trackingPage(c) {

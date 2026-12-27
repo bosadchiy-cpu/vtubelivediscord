@@ -32,6 +32,7 @@ type Emit = Box<dyn Fn(&str, Value) + Send>;
 static FPS: AtomicU32 = AtomicU32::new(30);
 const SECOND: Duration = Duration::from_secs(1);
 const KEEPALIVE: Duration = Duration::from_secs(10);
+// The name before 1.7.0: VTube Studio ties its permission to it, a new one would ask everybody again.
 const PLUGIN: &str = "Avatar Link";
 
 #[derive(Default)]
@@ -415,7 +416,7 @@ fn session_vmc(cx: &Ctx, cfg: &StreamCfg, stop: &AtomicBool) -> R<()> {
                         Source::Switched => st.reset(),
                         Source::Conflict => {
                             live = false;
-                            cx.status("conflict", &format!("На порт {} шлют две программы сразу — оставьте одну: VSeeFace или веб-камеру Avatar Link", cfg.vmc_port));
+                            cx.status("conflict", &format!("На порт {} шлют две программы сразу — оставьте одну: VSeeFace или веб-камеру Vtubster", cfg.vmc_port));
                         }
                         Source::Same => {}
                     }

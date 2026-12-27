@@ -85,10 +85,12 @@ export async function makeThumb(kind, bytes) {
     r.resize(320, 400);
     r.render(1 / 30);
     r.render(1 / 30);
-    // toDataURL right after drawing, before the WebGL buffer is cleared.
-    const url = canvas.toDataURL('image/png');
+    // Copied right after drawing, before the WebGL buffer is cleared. The renderer draws at the screen's pixel ratio:
+    // at 150% the picture of a detailed model would pass the server's 512 KB and be refused.
+    const out = new OffscreenCanvas(320, 400);
+    out.getContext('2d').drawImage(canvas, 0, 0, 320, 400);
     if ((canvas.getContext('webgl2') ?? canvas.getContext('webgl')).isContextLost()) throw new Error(LOST);
-    return await (await fetch(url)).blob();
+    return await out.convertToBlob({ type: 'image/png' });
   } finally {
     r.dispose();
   }

@@ -64,10 +64,10 @@ details .input { margin-top: 8px; }
 .ava.online::after { background: var(--ok); }
 .ava.live::after { background: var(--live); }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: #556; }
-.dot.live { background: var(--live); box-shadow: 0 0 0 0 var(--live); animation: pulse 1.6s infinite; }
+/* No endless animation, here or on the signal bars: it composes the page at the screen's full rate, even in the tray. */
+.dot.live { background: var(--live); }
 .dot.ok { background: var(--ok); }
 .dot.warn { background: #f0b429; }
-@keyframes pulse { 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 
 /* friends */
 .add { display: flex; gap: 8px; width: 340px; }
@@ -104,7 +104,7 @@ details .input { margin-top: 8px; }
 .card.pick { cursor: pointer; }
 .card.pick.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 .progress { height: 4px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 8px; }
-.progress i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .2s; }
+.progress i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
 
 /* stream */
 .picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; }
