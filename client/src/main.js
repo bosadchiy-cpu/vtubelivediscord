@@ -4,8 +4,9 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { check } from '@tauri-apps/plugin-updater';
 import { getVersion } from '@tauri-apps/api/app';
 import { WebviewWindow, getAllWebviewWindows } from '@tauri-apps/api/webviewWindow';
+import { availableMonitors } from '@tauri-apps/api/window';
 import { api, upload, connect, session, mailState, nickOf, loginOf, formerName, thumbUrl, avatarUrl, fmtSize, getModel, keepModel } from './api.js';
-import { makeThumb, createRenderer, DEFAULT_VIEW, clampView, retries, LOST } from './render/index.js';
+import { makeThumb, createRenderer, DEFAULT_VIEW, clampView, retries, beside, LOST } from './render/index.js';
 import { h, squarePng } from './dom.js';
 import * as FL from './facelink/index.js';
 import { trackingPage } from './facelink/panel.js';
@@ -39,7 +40,7 @@ const S = {
   friends: [],
   models: [],
   uploading: null,
-  watching: null,
+  watching: new Map(), // friend's id -> the friend and g, the place their window was opened at
   stream: { gen: 0, on: false, state: 'stopped', msg: '', viewers: 0 },
   settings: false,
   mail: null, // { mail, pending }; null: the server has no mail
@@ -164,9 +165,9 @@ function logout() {
   session.token = '';
   session.user = null;
   localStorage.removeItem('offline');
-  closeOverlay();
+  closeOverlays();
   if (isTauri()) WebviewWindow.getByLabel('obs').then((w) => w?.close()).catch(() => {});
-  Object.assign(S, { page: 'friends', friends: [], models: [], uploading: null, watching: null, settings: false, mail: null, mailForm: '', addTag: '' });
+  Object.assign(S, { page: 'friends', friends: [], models: [], uploading: null, watching: new Map(), settings: false, mail: null, mailForm: '', addTag: '' });
   drawMail();
   Object.assign(S.stream, { on: false, state: 'stopped', msg: '', viewers: 0 });
   pictures.clear();
@@ -212,30 +213,38 @@ function boot() {
 const go = (page) => { S.page = page; render(); };
 
 // ---------- watching ----------
-// One after another: two quick clicks would open two windows with one label, and only one of them could be closed.
+// A window per friend. One after another: two quick clicks would open two windows with one label, and only one of them could be closed.
 let opening = Promise.resolve();
 const watch = (f) => { opening = opening.then(() => openOverlay(f)).catch((e) => toast('Не удалось открыть окно: ' + (e?.message || e), { error: true })); };
-const show = () => emitTo('overlay', 'overlay-watch', { id: S.watching.id, name: nickOf(S.watching) });
-// A choice made while the avatar window was loading did not reach it: once it listens, it says whom it shows.
-if (isTauri()) listen('overlay-ready', ({ payload: id }) => { if (S.watching && S.watching.id !== id) show(); });
-async function openOverlay(f) {
-  const existing = await WebviewWindow.getByLabel('overlay'), closed = () => { S.watching = null; render(); };
-  S.watching = f;
-  render();
-  if (existing) {
-    existing.once('tauri://destroyed', closed); // this page may have been reloaded since the window was opened
-    return show();
-  }
+const overlayOf = (id) => `overlay-${id}`;
+// overlay.js saves the place of each friend's window and, for friends not watched yet, the last place of any.
+function savedGeom(key) {
   let g = null;
-  try { g = JSON.parse(localStorage.overlayGeom || 'null'); } catch {}
-  if (g?.h < 40) g = null; // versions up to 1.5.0 could save the strip that Windows makes of a minimized window
-  g ??= { w: 360, h: 480, x: screen.availWidth - 400, y: screen.availHeight - 520 };
+  try { g = JSON.parse(localStorage[key] || 'null'); } catch {}
+  return g?.h < 40 ? null : g; // versions up to 1.5.0 could save the strip that Windows makes of a minimized window
+}
+const rectOf = (g) => g.rect ?? Object.fromEntries(['x', 'y', 'w', 'h'].map((k) => [k, Math.round(g[k] * devicePixelRatio)]));
+async function openOverlay(f) {
+  const existing = await WebviewWindow.getByLabel(overlayOf(f.id)), closed = () => { S.watching.delete(f.id); render(); };
+  if (existing) {
+    S.watching.set(f.id, { ...S.watching.get(f.id), ...f });
+    render();
+    existing.once('tauri://destroyed', closed); // this page may have been reloaded since the window was opened
+    return emitTo(overlayOf(f.id), 'overlay-watch');
+  }
+  const key = `overlayGeom:${f.id}`;
+  let g = savedGeom(key) ?? savedGeom('overlayGeom') ?? { w: 360, h: 480, x: screen.availWidth - 400, y: screen.availHeight - 520 };
+  const taken = [...S.watching.values()].map((o) => rectOf(savedGeom(`overlayGeom:${o.id}`) ?? o.g ?? g));
+  const r = rectOf(g), at = beside(r, taken, await availableMonitors());
+  if (at !== r) localStorage[key] = JSON.stringify(g = { ...g, x: at.x / devicePixelRatio, rect: at });
+  S.watching.set(f.id, { ...f, g });
+  render();
   // Bring the window (it has no taskbar button) onto this screen: the monitor it stood on may be unplugged.
   // If that monitor is still there, overlay.js puts the window back exactly.
   const left = screen.availLeft ?? 0, top = screen.availTop ?? 0;
   g = { ...g, x: Math.min(Math.max(g.x, left - g.w + 80), left + screen.availWidth - 80), y: Math.min(Math.max(g.y, top), top + screen.availHeight - 80) };
   if (!localStorage.overlayGeom) localStorage.overlayLocked = '0'; // first time: let them place it
-  const w = new WebviewWindow('overlay', {
+  const w = new WebviewWindow(overlayOf(f.id), {
     url: `overlay.html?id=${f.id}&name=${encodeURIComponent(nickOf(f))}`,
     title: `Vtubster — ${nickOf(f)}`,
     transparent: true, decorations: false, alwaysOnTop: localStorage.overlayOnTop !== '0', skipTaskbar: true, shadow: false, minimizable: false,
@@ -244,14 +253,16 @@ async function openOverlay(f) {
   w.once('tauri://destroyed', closed);
   await new Promise((resolve, reject) => { w.once('tauri://created', resolve); w.once('tauri://error', (e) => { closed(); reject(e.payload); }); });
 }
-const closeOverlay = async () => (await WebviewWindow.getByLabel('overlay'))?.close();
+const closeOverlays = async () => { for (const w of await getAllWebviewWindows()) if (w.label.startsWith('overlay-')) w.close(); };
+/** To one window; it passes the change on to the others. */
+const tellOverlays = (event) => emitTo(overlayOf([...S.watching.keys()][0]), event);
 
 // ---------- pages ----------
 function friendRow(f) {
   const state = f.live ? 'live' : f.online ? 'online' : '';
   const acts = {
     friend: [
-      f.live && h('button.btn.live', { onclick: () => watch(f) }, S.watching?.id === f.id ? 'Смотрите' : 'Смотреть'),
+      f.live && h('button.btn.live', { onclick: () => watch(f) }, S.watching.has(f.id) ? 'Смотрите' : 'Смотреть'),
       h('button.btn.danger', { title: 'Удалить из друзей', onclick: guard(async () => { if (await confirm(`Удалить ${nickOf(f)} из друзей?`)) { await api('DELETE', `/api/friends/${f.id}`); await loadFriends(); } }) }, 'Удалить'),
     ],
     incoming: [
@@ -699,11 +710,11 @@ function render() {
   const me = session.user ?? { tag: 'Без входа#' };
   const main = h('main.main', {},
     updateBar(),
-    S.watching && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите ${nickOf(S.watching)}`),
-      h('button.btn', { onclick: () => emitTo('overlay', 'overlay-toggle-lock') }, 'Закрепить / переместить'),
-      h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { emitTo('overlay', 'overlay-toggle-top'); setTimeout(render, 150); } },
+    S.watching.size > 0 && h('div.watchbar', {}, h('span.dot.live'), h('b', {}, `Вы смотрите: ${[...S.watching.values()].map(nickOf).join(', ')}`),
+      h('button.btn', { onclick: () => tellOverlays('overlay-toggle-lock') }, 'Закрепить / переместить'),
+      h('button.btn', { 'aria-pressed': String(localStorage.overlayOnTop !== '0'), onclick: () => { tellOverlays('overlay-toggle-top'); setTimeout(render, 150); } },
         localStorage.overlayOnTop !== '0' ? 'Поверх окон: вкл' : 'Поверх окон: выкл'),
-      h('button.btn', { onclick: closeOverlay }, 'Закрыть'),
+      h('button.btn', { onclick: closeOverlays }, S.watching.size > 1 ? 'Закрыть все' : 'Закрыть'),
       h('span.muted', { style: 'flex-basis:100%;font-size:12px' }, 'Не видно поверх игры? Включите в игре режим «в окне без рамки».')),
     { friends: pageFriends, library: pageLibrary, stream: pageStream, tracking: () => trackingPage({ selModel, toast }) }[S.page]());
   const scroll = app.querySelector('.main')?.scrollTop ?? 0;

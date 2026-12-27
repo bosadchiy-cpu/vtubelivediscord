@@ -49,6 +49,15 @@ export function retries() {
 export const onScreen = (r, monitors) => monitors.some(({ position: p, size: s }) =>
   Math.min(r.x + r.w, p.x + s.width) - Math.max(r.x, p.x) >= 80 && Math.min(r.y + r.h, p.y + s.height) - Math.max(r.y, p.y) >= 80);
 
+/** Where a window opens: at its place r, or beside it if one of the windows `taken` already stands there. In physical pixels. */
+export function beside(r, taken, monitors) {
+  const free = (x) => !taken.some((t) => Math.abs(t.x - x) < r.w / 4 && Math.abs(t.y - r.y) < r.h / 4);
+  const seen = (x) => onScreen({ ...r, x: x + r.w / 2 - 40, w: 80 }, monitors); // the middle, where the toolbar is
+  if (free(r.x)) return r;
+  for (let k = 1; k < 20; k++) for (const x of [r.x - k * r.w, r.x + k * r.w]) if (free(x) && seen(x)) return { ...r, x };
+  return r;
+}
+
 export const LOST = 'видеокарта перезапустилась. Если повторяется, обновите её драйвер';
 /** onLost: called once when the graphics context is gone (driver reset, sleep, GPU switch), not on dispose().
  * maxTexture: small views need no 4096x4096 textures, which take 300-500 MB of graphics memory per VRM view. */

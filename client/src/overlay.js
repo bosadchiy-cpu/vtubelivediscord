@@ -1,6 +1,6 @@
-// Transparent always-on-top window that shows a friend's avatar live.
+// Transparent always-on-top window that shows a friend's avatar live. One window per friend.
 import { getCurrentWindow, availableMonitors, cursorPosition, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
-import { listen, emitTo } from '@tauri-apps/api/event';
+import { listen, emit } from '@tauri-apps/api/event';
 import { isTauri, invoke } from '@tauri-apps/api/core';
 import { connect, getModel } from './api.js';
 import { createRenderer, DEFAULT_VIEW, clampView, pacer, retries, onScreen, LOST } from './render/index.js';
@@ -8,7 +8,7 @@ import { createRenderer, DEFAULT_VIEW, clampView, pacer, retries, onScreen, LOST
 // Outside Tauri (plain browser preview) the window controls are skipped.
 const win = isTauri() ? getCurrentWindow() : null;
 const q = new URLSearchParams(location.search);
-let streamer = { id: +q.get('id'), name: q.get('name') };
+const streamer = { id: +q.get('id'), name: q.get('name') };
 const stage = document.getElementById('stage');
 const msg = document.getElementById('msg');
 // Connection and model report separately; without a connection the model's state does not matter.
@@ -44,9 +44,8 @@ const setLocked = (v) => setMode(v ? 'locked' : 'move');
 
 // ---------- framing: the streamer's choice, unless the friend set their own ----------
 let streamerView = null, myView = null;
-const myKey = () => 'myview:' + streamer.id;
-function loadMyView() { try { myView = JSON.parse(localStorage[myKey()]); } catch { myView = null; } }
-loadMyView();
+const myKey = 'myview:' + streamer.id;
+try { myView = JSON.parse(localStorage[myKey]); } catch {}
 const effView = () => ({ ...DEFAULT_VIEW, ...(myView ?? streamerView) });
 function applyView() {
   renderer?.setView(effView());
@@ -54,16 +53,15 @@ function applyView() {
 }
 function setMyView(v) {
   myView = clampView(v);
-  localStorage[myKey()] = JSON.stringify(myView);
+  localStorage[myKey] = JSON.stringify(myView);
   applyView();
 }
-$('reset').onclick = () => { myView = null; localStorage.removeItem(myKey()); applyView(); };
+$('reset').onclick = () => { myView = null; localStorage.removeItem(myKey); applyView(); };
 
-// ---------- always on top (the Rust side also keeps it above the taskbar) ----------
+// ---------- always on top (the Rust side also keeps it above the taskbar), one setting for all avatar windows ----------
 let onTop = localStorage.overlayOnTop !== '0';
 async function setOnTop(v) {
   onTop = v;
-  localStorage.overlayOnTop = v ? '1' : '0';
   $('top').classList.toggle('on', v);
   $('top').title = v ? 'Поверх всех окон: вкл' : 'Поверх всех окон: выкл (панель задач и окна закрывают аватар)';
   if (!win) return;
@@ -71,7 +69,9 @@ async function setOnTop(v) {
   await invoke('set_on_top', { on: v });
 }
 setOnTop(onTop);
-$('top').onclick = () => setOnTop(!onTop);
+const toggleTop = () => { localStorage.overlayOnTop = onTop ? '0' : '1'; setOnTop(!onTop); };
+$('top').onclick = toggleTop;
+addEventListener('storage', () => { if (onTop !== (localStorage.overlayOnTop !== '0')) setOnTop(!onTop); }); // changed in another window
 
 const curW = () => (geom ? geom.w / devicePixelRatio : innerWidth);
 const updatePct = () => { $('pct').textContent = Math.round((curW() / BASE_W) * 100) + '%'; };
@@ -116,18 +116,14 @@ frame.addEventListener('dblclick', () => setMode('locked'));
 addEventListener('resize', () => { renderer?.resize(innerWidth, innerHeight); updatePct(); });
 
 if (win) {
-  listen('overlay-toggle-lock', () => setLocked(mode !== 'locked'));
-  listen('overlay-toggle-top', () => setOnTop(!onTop));
-  listen('overlay-watch', (e) => {
-    win.unminimize();
-    streamer = e.payload;
-    history.replaceState(null, '', `?id=${streamer.id}&name=${encodeURIComponent(streamer.name)}`); // for a reload
-    streamerView = null;
-    loadMyView();
-    applyView();
-    ws.send({ t: 'watch', id: streamer.id });
-  }).then(() => emitTo('main', 'overlay-ready', streamer.id));
+  // win.listen: a plain listen() also hears what is sent to the other windows.
+  // One window decides for all: windows in different states would only swap them.
+  win.listen('overlay-toggle-lock', () => emit('overlay-lock', mode !== 'locked'));
+  listen('overlay-lock', (e) => setLocked(e.payload));
+  win.listen('overlay-toggle-top', toggleTop);
+  win.listen('overlay-watch', () => { win.unminimize(); ws.send({ t: 'watch', id: streamer.id }); });
 
+  const geomKey = 'overlayGeom:' + streamer.id;
   let saveTimer;
   const refreshGeom = async () => {
     const [p, s] = await Promise.all([win.outerPosition(), win.outerSize()]);
@@ -137,12 +133,12 @@ if (win) {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       const k = devicePixelRatio;
-      localStorage.overlayGeom = JSON.stringify({ x: geom.x / k, y: geom.y / k, w: geom.w / k, h: geom.h / k, rect: geom });
+      localStorage.overlayGeom = localStorage[geomKey] = JSON.stringify({ x: geom.x / k, y: geom.y / k, w: geom.w / k, h: geom.h / k, rect: geom });
     }, 400);
   };
   // main.js opens the window only near its last place: logical pixels are ambiguous with several monitors.
   const restore = async () => {
-    const g = JSON.parse(localStorage.overlayGeom ?? 'null'), px = (v) => Math.round(v * devicePixelRatio);
+    const g = JSON.parse(localStorage[geomKey] ?? localStorage.overlayGeom ?? 'null'), px = (v) => Math.round(v * devicePixelRatio);
     const r = g?.rect ?? (g && { x: px(g.x), y: px(g.y), w: px(g.w), h: px(g.h) }); // no rect: saved by 1.5.0
     if (!r || !onScreen(r, await availableMonitors())) return;
     const at = new PhysicalPosition(r.x, r.y);

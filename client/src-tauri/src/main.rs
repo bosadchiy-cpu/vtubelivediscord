@@ -93,31 +93,35 @@ fn zip_model(model: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// "Always on top" that also beats the taskbar. The taskbar is a topmost window too, and activating
-/// it lifts it above other topmost windows, so a foreground-change hook puts the overlay back on top
+/// it lifts it above other topmost windows, so a foreground-change hook puts the overlays back on top
 /// at that moment (no polling). Off = a normal window, which the taskbar always covers.
 #[cfg(windows)]
 mod on_top {
-    use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+    use std::{collections::BTreeMap, sync::Mutex};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    static OVERLAY: AtomicIsize = AtomicIsize::new(0); // overlay HWND while "on top" is on, else 0
+    static OVERLAYS: Mutex<BTreeMap<String, isize>> = Mutex::new(BTreeMap::new()); // label -> HWND of those with "on top" on
 
     fn place(h: isize, top: bool) {
         let after = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
         unsafe { SetWindowPos(h as HWND, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
     }
-    pub fn set(h: isize, top: bool) {
-        OVERLAY.store(if top { h } else { 0 }, Relaxed);
+    pub fn set(label: &str, h: isize, top: bool) {
+        if top {
+            OVERLAYS.lock().unwrap().insert(label.into(), h);
+        } else {
+            clear(label);
+        }
         place(h, top);
     }
-    pub fn clear() {
-        OVERLAY.store(0, Relaxed); // the HWND value may be reused by another window later
+    pub fn clear(label: &str) {
+        OVERLAYS.lock().unwrap().remove(label); // the HWND value may be reused by another window later
     }
     unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
-        let h = OVERLAY.load(Relaxed);
-        if h != 0 {
+        let all = OVERLAYS.lock().unwrap().clone(); // not locked while placing: that calls window procedures
+        for h in all.into_values() {
             place(h, true);
         }
     }
@@ -131,7 +135,7 @@ mod on_top {
 fn set_on_top(window: tauri::WebviewWindow, on: bool) {
     #[cfg(windows)]
     if let Ok(h) = window.hwnd() {
-        on_top::set(h.0 as isize, on);
+        on_top::set(window.label(), h.0 as isize, on);
     }
 }
 
@@ -216,6 +220,13 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// To one avatar window; it passes the change on to the others.
+fn tell_overlays(app: &AppHandle, event: &str) {
+    if let Some(label) = app.webview_windows().into_keys().find(|l| l.starts_with("overlay-")) {
+        let _ = app.emit_to(label, event, ());
+    }
+}
+
 fn main() {
     // The stream's wss:// and the updater's https:// share one process-wide TLS backend.
     #[allow(deprecated)] // only flags missing post-quantum key exchange
@@ -245,12 +256,8 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "show" => show_main(app),
-                    "lock" => {
-                        let _ = app.emit_to("overlay", "overlay-toggle-lock", ());
-                    }
-                    "top" => {
-                        let _ = app.emit_to("overlay", "overlay-toggle-top", ());
-                    }
+                    "lock" => tell_overlays(app, "overlay-toggle-lock"),
+                    "top" => tell_overlays(app, "overlay-toggle-top"),
                     "quit" => {
                         // The page gives the webcam its automatic exposure back.
                         let _ = app.emit_to("main", "quit", ());
@@ -277,7 +284,7 @@ fn main() {
                 let _ = w.hide();
             }
             #[cfg(windows)]
-            WindowEvent::Destroyed if w.label() == "overlay" => on_top::clear(),
+            WindowEvent::Destroyed => on_top::clear(w.label()),
             _ => {}
         })
         .run(tauri::generate_context!())

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { onScreen, pacer, retries } from '../src/render/index.js';
+import { beside, onScreen, pacer, retries } from '../src/render/index.js';
 
 const run = (hz, fps, seconds = 20) => {
   const due = pacer(), at = [];
@@ -44,4 +44,17 @@ test('the avatar window returns only to a monitor that is there', () => {
   assert.ok(onScreen(win(-60, 500), [main]), 'partly over the left edge');
   assert.ok(!onScreen(win(-281, 500), [main]), 'only 79 pixels left');
   assert.ok(!onScreen(win(1900, 500), [main, mon(1920, 2000, 1920, 1080)]), 'between monitors that do not touch');
+});
+
+test('a window opens beside the ones that stand in its place, never outside the screens', () => {
+  const main = [{ position: { x: 0, y: 0 }, size: { width: 1920, height: 1080 } }], win = (x, y = 560) => ({ x, y, w: 360, h: 480 });
+  const xs = (x, n) => { const all = []; while (all.length < n) all.push(beside(win(x), all, main)); return all.map((r) => r.x); };
+  assert.deepEqual(xs(1520, 3), [1520, 1160, 800], 'from the right edge to the left');
+  assert.deepEqual(xs(0, 3), [0, 360, 720], 'from the left edge to the right');
+  assert.equal(new Set(xs(700, 5)).size, 5);
+  const own = win(1300);
+  assert.equal(beside(own, [win(1520), win(1300, 20)], main), own, 'a place of its own is kept, even if they overlap a little');
+  const lost = win(5000);
+  assert.equal(beside(lost, [win(1520)], main), lost, 'an unplugged monitor is left to the caller');
+  assert.equal(beside(own, [own], []), own, 'nowhere to go');
 });
