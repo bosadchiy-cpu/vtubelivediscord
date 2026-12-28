@@ -4,7 +4,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { channels, poses, v3extra } from '../facelink/motion.js';
 import { applyGaze, gazeRoute, isGaze, gazeKeys } from './gaze.js';
-import { DEFAULT_VIEW } from './index.js';
+import { DEFAULT_VIEW, mouthShare, speed } from './index.js';
 
 // VMC sends Unity HumanBodyBones names; VRM 1.0 renamed the thumb chain.
 const THUMB = { ThumbProximal: 'ThumbMetacarpal', ThumbIntermediate: 'ThumbProximal' };
@@ -110,8 +110,25 @@ export async function createVrm(canvas, bytes, maxTexture) {
   const tv = new THREE.Vector3();
   let hipsTarget = null;
 
+  const moves = (name) => {
+    const out = new Map();
+    for (const b of vrm.expressionManager?.getExpression(resolve(name))?.binds ?? []) for (const mesh of b.primitives ?? []) {
+      const p = mesh.geometry.morphAttributes.position?.[b.index];
+      if (!p) continue;
+      if (!out.has(mesh)) out.set(mesh, new Float32Array(p.count * 3));
+      const d = out.get(mesh);
+      for (let i = 0; i < p.count; i++) { d[3 * i] += p.getX(i) * b.weight; d[3 * i + 1] += p.getY(i) * b.weight; d[3 * i + 2] += p.getZ(i) * b.weight; }
+    }
+    return out;
+  };
+
   return {
     capabilities,
+    /** { expression: how far it opens the mouth by itself }, see mouthShare. */
+    mouths(names) {
+      const jaw = moves('JawOpen');
+      return Object.fromEntries(names.map((n) => [n, mouthShare(jaw, moves(n))]));
+    },
     setSchema(s) {
       // A stream can switch senders mid-session. Release stale expressions and eye transforms.
       for (const b of blends) if (b.name) vrm.expressionManager.setValue(b.name, 0);
@@ -128,7 +145,7 @@ export async function createVrm(canvas, bytes, maxTexture) {
       blends = (s.blends ?? []).map((n) => ({
         name: isGaze(n) && route !== 'shapes' ? null : resolve(n),
         key: route === 'lookAt' && canonical.get(n.toLowerCase()),
-        value: 0, target: 0,
+        speed: speed(n), value: 0, target: 0,
       }));
       wide = ['EyeWideLeft', 'EyeWideRight'].map((n) => blends[(s.blends ?? []).indexOf(n)]);
     },
@@ -152,7 +169,7 @@ export async function createVrm(canvas, bytes, maxTexture) {
       // (0,0,0) = the sender gave no hips position (webcam tracker): keep the model's own rest height.
       if (hips && hipsTarget && hipsTarget.some((v) => v !== 0)) hips.position.lerp(tv.set(...hipsTarget), a);
       for (const b of blends) {
-        b.value += (b.target - b.value) * a;
+        b.value += (b.target - b.value) * (1 - Math.exp(-dt * b.speed));
         if (b.name) vrm.expressionManager.setValue(b.name, b.value);
         if (b.key) values[b.key] = b.value;
       }

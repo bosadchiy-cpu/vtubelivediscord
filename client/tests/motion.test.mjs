@@ -62,6 +62,7 @@ test('manual poses cross-fade without stacking and blink has its own response', 
   m.input({ ...rest, EyeBlinkRight: 1, BrowInnerUp: 1 }, 0);
   const a = m.tick(0);
   assert.ok(a.blends.EyeBlinkRight > a.blends.BrowInnerUp);
+  m.options = settings({ mouths: { WinkLeft: 0.45, Laugh: 1.4 } });
   m.pose = 'WinkLeft';
   const b = m.tick(30);
   assert.ok(b.blends.WinkLeft > 0 && b.blends.WinkLeft < 0.25);
@@ -69,7 +70,7 @@ test('manual poses cross-fade without stacking and blink has its own response', 
     if (t > 830) m.pose = 'Laugh';
     m.input({ ...rest, JawOpen: 1 }, t);
     const { blends: x } = m.tick(t);
-    assert.ok(x.WinkLeft + x.Laugh + x.JawOpen <= 1.00001);
+    assert.ok(x.WinkLeft + x.Laugh <= 1.00001 && 0.45 * x.WinkLeft + x.Laugh + x.JawOpen <= 1.00001);
   }
   assert.ok(m.state.Laugh > 0.99);
 });
@@ -489,4 +490,127 @@ test('a slow tracker still moves the head on every tick, and a short gap does no
   assert.ok(Math.min(...speed) > 0.5 && Math.max(...speed) < 1.6, Math.min(...speed).toFixed(2) + '..' + Math.max(...speed).toFixed(2));
   assert.equal(m.tick(m.at + 450).ok, true);
   assert.equal(m.tick(m.at + 501).ok, false);
+});
+
+// ---- real speech: the camera mouth is never numb, syllables stay syllables, nothing flutters ----
+import { speed } from '../src/render/index.js';
+/** Plays face(t) (seconds after calibration) at 30 pictures and 60 ticks a second; calls each(t, tick, shown) with what the renderer shows. */
+const play = (opts, seconds, face, each, { pose = '', mic } = {}) => {
+  const m = new Motion(), shown = {};
+  m.options = settings(opts);
+  m.calibrate();
+  for (let t = 0; t <= 1700; t += 50) m.input({ ...rest, JawOpen: 0.01 }, t);
+  m.pose = pose;
+  for (let i = 0; i < seconds * 60; i++) {
+    const now = 1700 + (i * 1000) / 60;
+    if (i % 2 === 0) m.input({ ...rest, JawOpen: 0.01, ...face(i / 60) }, now);
+    if (mic) m.voice(mic(i / 60), now);
+    const o = m.tick(now);
+    for (const [k, x] of Object.entries(o.blends)) shown[k] = (shown[k] ?? 0) + (x - (shown[k] ?? 0)) * -Math.expm1(-speed(k) / 60);
+    each(i / 60, o, shown);
+  }
+};
+test('voice mode only adds: a silent room never shuts a mouth the camera sees open, and never opens a closed one', () => {
+  const run = (opts, jaw, mic) => { let last; play(opts, 3, () => ({ JawOpen: jaw }), (t, o) => { last = o.blends.JawOpen; }, { mic }); return last; };
+  const room = (t) => -72 + 3 * Math.sin(t * 50), loud = (t) => (t < 1 ? -72 : -25);
+  for (const opts of [{}, { mouth: 200, jaw: 0 }]) for (const jaw of [0.12, 0.25, 0.5]) {
+    const camera = run(opts, jaw);
+    assert.ok(camera > 0.3 && Math.abs(run({ ...opts, voice: true }, jaw, room) - camera) < 0.01, 'room only, jaw ' + jaw);
+    assert.ok(run({ ...opts, voice: true }, jaw, loud) >= camera - 0.01);
+  }
+  assert.ok(run({ voice: true }, 0.12, loud) > run({}, 0.12) + 0.2, 'a loud syllable opens further');
+  assert.equal(run({ voice: true, mouth: 200, jaw: 0 }, 0.01, room), 0, 'closed lips in a quiet room');
+});
+test('every held pose keeps the live jaw and lips, less only what the model opens in that pose itself', () => {
+  const run = (pose, face, opts) => { let last; play(opts, 3, () => face, (t, o) => { last = o.blends; }, { pose }); return last; };
+  const talking = { JawOpen: 0.25, MouthFunnel: 0.3, EyeBlinkLeft: 0.7, EyeBlinkRight: 0.7 }, free = run('', talking);
+  for (const [i, pose] of poses.entries()) for (const own of [0, (i % 5) / 4]) {
+    const b = run(pose, talking, { mouths: { [pose]: own } });
+    for (const k of ['JawOpen', 'MouthFunnel']) assert.ok(Math.abs(b[k] - (1 - own) * free[k]) < 0.01, `${pose} ${own} ${k} ${b[k].toFixed(2)}`);
+    assert.ok(b[pose] > 0.99 && b.EyeBlinkLeft < 0.01, 'the lids stay with the pose');
+  }
+  assert.ok(Math.abs(run('JoyFull', talking, { mapV3: true, mouths: { JoyFull: 0, JoyManual: 0.9 } }).JawOpen - 0.1 * run('', talking, { mapV3: true }).JawOpen) < 0.01, 'v3: the group that is really sent');
+  assert.ok(run('Laugh', talking).JawOpen > 0.4 * free.JawOpen, 'no model measured yet');
+  assert.ok(run('Yawn', talking).JawOpen <= 1 && run('Yawn', talking).MouthFunnel < 0.01, 'a yawn needs the whole mouth');
+});
+test('syllables keep their shape and time at 200%, small openings show, the gain slider only opens further', () => {
+  const syllables = (t) => 0.21 - 0.19 * Math.cos(2 * Math.PI * 4 * t), seen = [];
+  play({ mouth: 200, jaw: 0 }, 4, (t) => ({ JawOpen: syllables(t) }), (t, o, x) => { if (t > 1) seen.push([t, x.JawOpen]); });
+  const like = (late) => {
+    const a = seen.map(([t]) => syllables(t - late / 1000)), b = seen.map((x) => x[1]), mid = (x) => x.reduce((p, q) => p + q) / x.length, A = mid(a), B = mid(b);
+    const sum = (f) => a.reduce((s, _, i) => s + f(a[i] - A, b[i] - B), 0);
+    return sum((p, q) => p * q) / Math.sqrt(sum((p) => p * p) * sum((_, q) => q * q));
+  };
+  const late = [0, 10, 20, 30, 40, 50, 60, 70, 80].reduce((a, b) => (like(b) > like(a) ? b : a));
+  assert.ok(late <= 40 && like(late) > 0.95, `${late} ms late, likeness ${like(late).toFixed(2)}`);
+  const open = seen.filter((x) => x[1] > 0.5);
+  assert.ok(open.filter((x) => x[1] > 0.97).length < 0.35 * open.length, 'not at the ceiling');
+  assert.ok(Math.min(...seen.map((x) => x[1])) < 0.45 && Math.max(...seen.map((x) => x[1])) > 0.85);
+  const jaw = (mouth, x) => { let last; play({ mouth, jaw: 0 }, 1, () => ({ JawOpen: x }), (t, o) => { last = o.blends.JawOpen; }); return last; };
+  assert.ok(jaw(200, 0.04) > 0.35 && jaw(120, 0.04) > 0.25, 'lips just parted');
+  for (const x of [0.03, 0.08, 0.2, 0.4, 0.8]) {
+    const steps = [0, 25, 50, 100, 120, 150, 200].map((g) => jaw(g, x));
+    assert.ok(steps[0] < 0.1 && steps.every((s, i) => !i || s >= steps[i - 1] - 1e-9), x + ': ' + steps.map((s) => s.toFixed(2)).join(' '));
+  }
+});
+test('a wide open mouth is rounded only a little, a nearly closed one fully', () => {
+  const pucker = (jaw) => { let last; play({ mouth: 200, jaw: 0 }, 1, () => ({ JawOpen: jaw, MouthPucker: 0.6 }), (t, o) => { last = o.blends; }); return last.MouthPucker; };
+  assert.ok(pucker(0.01) > 0.97 && pucker(0.7) > 0.2 && pucker(0.7) < 0.35, pucker(0.7).toFixed(2));
+});
+test('lids: small scores and a trembling squint do not flutter, a blink closes fully at once', () => {
+  const travel = (face) => { let sum = 0, last = null; play({}, 4, face, (t, o, x) => { if (t > 1.5) { sum += Math.abs(x.EyeBlinkLeft - last); } last = x.EyeBlinkLeft; }); return sum / 2.5; };
+  const both = (x) => ({ EyeBlinkLeft: x, EyeBlinkRight: x });
+  assert.ok(travel((t) => both(0.12 + 0.06 * Math.sin(t * 25))) < 0.01, 'talking, looking down');
+  assert.ok(travel((t) => both(0.4 + 0.06 * Math.sin(t * 25))) < 0.05, 'squinting');
+  let closed = 0, at = null;
+  play({}, 3, (t) => both(t >= 2 && t < 2.13 ? 0.5 : 0.08), (t, o, x) => { if (t > 1.9) { closed = Math.max(closed, x.EyeBlinkLeft); if (x.EyeBlinkLeft > 0.5) at ??= t - 2; } });
+  assert.ok(closed > 0.93 && at < 0.05, `${closed.toFixed(2)} after ${at?.toFixed(3)} s`);
+});
+test('eyes kept shut stay shut and open again; eyes that only narrow stay between', () => {
+  const lid = (face, at) => { let x; play({}, 3, face, (t, o, seen) => { if (t < at) x = seen.EyeBlinkLeft; }); return x; };
+  const from1 = (a, b = a) => (t) => { const x = t < 1 ? 0.05 : t < 2.5 ? a : b; return { EyeBlinkLeft: x, EyeBlinkRight: x }; };
+  for (const x of [0.45, 0.5, 0.6, 0.8]) assert.ok(lid(from1(x), 2.5) > 0.98, 'shut for 1.5 s, score ' + x);
+  assert.ok(lid((t) => from1(0.6 + 0.12 * Math.sin(t * 25))(t), 2.5) > 0.98, 'squeezed and trembling');
+  assert.ok(lid(from1(0.7, 0.25), 3) < 0.35 && lid(from1(0.5, 0.1), 2.7) < 0.05, 'open again');
+  const narrow = lid((t) => from1(0.4 * Math.min(1, Math.max(0, t - 1) / 0.8))(t), 2.5);
+  assert.ok(narrow > 0.35 && narrow < 0.7, 'narrowed ' + narrow.toFixed(2));
+});
+test('syllables do not switch emotions, a lasting face does; wide eyes with lowered brows are not surprise', () => {
+  const shows = (face, seconds = 4) => { const list = []; let end; play({}, seconds, face, (t, o) => { const e = o.autoWeight > 0.12 ? o.auto : ''; if (e && e !== list.at(-1)) list.push(e); end = e; }); return { list, end }; };
+  const syllable = (t) => t % 0.5 < 0.15, smile = { MouthSmileLeft: 0.5, MouthSmileRight: 0.5 }, frown = { BrowDownLeft: 0.2, BrowDownRight: 0.2 };
+  assert.deepEqual(shows((t) => (syllable(t) ? { ...smile, JawOpen: 0.3 } : { MouthPucker: 0.1 })).list, [], 'speech alone');
+  assert.deepEqual(shows((t) => ({ ...frown, ...(syllable(t) ? { ...smile, JawOpen: 0.3 } : {}) })).list, ['AngryFull'], 'an angry sentence');
+  assert.deepEqual(shows((t) => ({ ...frown, EyeWideLeft: 0.1, EyeWideRight: 0.1, JawOpen: syllable(t) ? 0.5 : 0.1 })).list, ['AngryFull']);
+  assert.notEqual(shows(() => ({ ...frown, EyeSquintLeft: 0.3, EyeSquintRight: 0.3 })).end, 'AngryFull', 'tears');
+  assert.equal(shows((t) => (t < 2 ? frown : smile)).end, 'JoyFull', 'a new face takes over');
+});
+test('a grimace is not joy, tears and lasting worry are sorrow, a frown shows at once', () => {
+  const run = (face, opts) => { const at = {}; let end, b; play(opts, 4, face, (t, o) => { end = o.autoWeight > 0.12 ? o.auto : ''; if (end) at[end] ??= t; b = o.blends; }); return { at, end, b }; };
+  const two = (name, x) => ({ [name + 'Left']: x, [name + 'Right']: x }), frown = two('BrowDown', 0.25);
+  const disgust = run(() => ({ ...frown, ...two('EyeSquint', 0.15), ...two('MouthSmile', 0.5), ...two('MouthUpperUp', 0.2) }));
+  assert.deepEqual(Object.keys(disgust.at), ['AngryFull'], 'bared teeth under lowered brows');
+  assert.ok(disgust.b.NoseSneerLeft > 0.6 && run(() => two('MouthUpperUp', 0.2)).b.NoseSneerLeft < 0.01, 'the nose wrinkles with them, not with every "e"');
+  assert.equal(run(() => ({ ...frown, ...two('MouthUpperUp', 0.2) }), { expr: 0 }).b.NoseSneerLeft, 0);
+  assert.equal(run(() => ({ ...frown, ...two('EyeSquint', 0.2) })).end, 'SorrowFull', 'tears');
+  const brows = { BrowInnerUp: 0.35 };
+  assert.equal(run(() => brows).end, 'SorrowFull', 'worry');
+  assert.ok(!run((t) => (t % 2 < 0.6 ? brows : {})).at.SorrowFull, 'a raise in passing');
+  const after = run((t) => ({ ...brows, ...(t < 1.5 ? two('MouthSmile', 0.5) : {}) })).at.SorrowFull ?? 9, alone = run(() => brows).at.SorrowFull;
+  assert.ok(after - 1.5 > alone, `a smile that has just ended: ${after.toFixed(2)} s, without ${alone.toFixed(2)} s`);
+  assert.ok(run(() => frown).at.AngryFull < 0.35, 'quick');
+  assert.deepEqual(run(() => ({ ...brows, ...two('EyeWide', 0.14) })).at, {}, 'raised brows over wide eyes are not worry');
+  assert.deepEqual(run(() => ({ ...two('EyeWide', 0.14), JawOpen: 0.6 })).at, {}, 'a shout with wide eyes is not surprise');
+});
+test('laughter stays laughter while the jaw goes up and down, and closed lips keep time with the jaw', () => {
+  const seen = [], big = { MouthSmileLeft: 0.6, MouthSmileRight: 0.6, MouthUpperUpLeft: 0.3, MouthUpperUpRight: 0.3 };
+  play({ mapV3: true }, 6, (t) => ({ ...big, JawOpen: t % 1 < 0.5 ? 0.4 : 0.06 }), (t, o) => { if (t > 2 && o.auto !== seen.at(-1)) seen.push(o.auto); });
+  assert.deepEqual(seen, ['LaughLive']);
+  let early, end;
+  play({}, 1, (t) => ({ JawOpen: t < 0.5 ? 0.01 : 0.4, MouthClose: t < 0.5 ? 0 : 0.5 }), (t, o) => { if (t < 0.55) early = o.blends; end = o.blends; });
+  assert.ok(Math.abs(early.MouthClose / end.MouthClose - early.JawOpen / end.JawOpen) < 0.1);
+});
+test('the leading emotion yields only to a clearly stronger one', () => {
+  const seen = [], face = (t) => ({ BrowDownLeft: 0.25, BrowDownRight: 0.25, MouthSmileLeft: t < 1.5 ? 0 : 0.23 + 0.03 * Math.sin(t * 6), MouthSmileRight: t < 1.5 ? 0 : 0.23 + 0.03 * Math.sin(t * 6) });
+  play({ mapV3: true }, 5, face, (t, o) => { const e = o.autoWeight > 0.12 ? o.auto : ''; if (e && e !== seen.at(-1)) seen.push(e); });
+  assert.ok(seen.length <= 2, seen.join(' '));
 });

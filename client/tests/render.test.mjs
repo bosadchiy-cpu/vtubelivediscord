@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { beside, onScreen, pacer, retries } from '../src/render/index.js';
+import { readFileSync } from 'node:fs';
+import { beside, mouthShare, onScreen, pacer, retries, speed } from '../src/render/index.js';
 
 const run = (hz, fps, seconds = 20) => {
   const due = pacer(), at = [];
@@ -57,4 +58,23 @@ test('a window opens beside the ones that stand in its place, never outside the 
   const lost = win(5000);
   assert.equal(beside(lost, [win(1520)], main), lost, 'an unplugged monitor is left to the caller');
   assert.equal(beside(own, [own], []), own, 'nowhere to go');
+});
+
+test('mouth opening and blinks are shown faster than the rest, in every model format', () => {
+  for (const n of ['JawOpen', 'MouthClose', 'A', 'aa', 'Blink', 'Blink_L', 'EyeBlinkLeft', 'ParamMouthOpenY', 'ParamEyeLOpen', 'EyeOpenRight', 'PARAM_MOUTH_OPEN_Y', 'PARAM_EYE_L_OPEN']) assert.equal(speed(n), 60, n);
+  for (const n of ['BrowDownLeft', 'MouthPucker', 'MouthSmileLeft', 'EyeLookUpLeft', 'EyeWideLeft', 'JoyFull', 'Angry', 'ParamAngleX', 'PARAM_MOUTH_FORM']) assert.equal(speed(n), 25, n);
+  for (const f of ['vrm', 'live2d']) assert.match(readFileSync(new URL(`../src/render/${f}.js`, import.meta.url), 'utf8'), /speed: speed\(.*[\s\S]*Math\.exp\(-dt \* \w+\.speed\)/, f);
+});
+
+test("a pose's own mouth is measured where the jaw moves most", () => {
+  const face = 'mesh', move = (...points) => new Map([[face, new Float32Array(points.flat())]]);
+  const jaw = move([0, -4, 1], [0, -3, 1], [1, 0, 0], [0, -0.5, 0]); // chin, lower lip, mouth corner, cheek
+  const share = (pose) => +mouthShare(jaw, pose).toFixed(2);
+  assert.equal(share(jaw), 1);
+  assert.equal(share(move([0, -2, 0.5], [0, -1.5, 0.5], [0, 0, 0], [0, 0, 0])), 0.5);
+  assert.equal(share(move([0, 0, 0], [0, 0, 0], [3, 3, 0], [0, 9, 0])), 0, 'a smile');
+  assert.equal(share(move([0, 1, 0], [0, 1, 0], [0, 0, 0], [0, 0, 0])), 0, 'pressed shut');
+  assert.equal(share(move([0, -9, 2], [0, -9, 2], [0, 0, 0], [0, 0, 0])), 1, 'wider than the jaw');
+  assert.equal(share(new Map()), 0, 'a pose the model does not have');
+  assert.equal(mouthShare(new Map(), jaw), 0, 'a model without a jaw shape');
 });

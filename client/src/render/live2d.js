@@ -3,7 +3,7 @@
 import * as PIXI from 'pixi.js';
 import { Live2DModel, Cubism4ModelSettings } from 'pixi-live2d-display/cubism4';
 import { unzipSync, strFromU8 } from 'fflate';
-import { DEFAULT_VIEW } from './index.js';
+import { DEFAULT_VIEW, speed } from './index.js';
 
 // PixiJS refuses to start under our Content-Security-Policy (no eval), but only its own shaders need eval;
 // Cubism draws with shaders of its own.
@@ -78,7 +78,7 @@ export async function createLive2d(canvas, bytes) {
       ver = s.v;
       params = (s.params ?? []).map(([id, min, max]) => {
         const index = core.getParameterIndex(id);
-        return { index, min, span: max - min, value: index >= 0 ? core.getParameterValueByIndex(index) : 0, target: 0 };
+        return { index, min, span: max - min, speed: speed(id), value: index >= 0 ? core.getParameterValueByIndex(index) : 0, target: 0 };
       });
     },
     frame(buf) {
@@ -88,8 +88,7 @@ export async function createLive2d(canvas, bytes) {
     },
     render(dt) {
       if (devicePixelRatio !== dpr) fit(); // moved to a screen with another scale
-      const a = 1 - Math.exp(-dt * 25);
-      for (const p of params) p.value += (p.target - p.value) * a;
+      for (const p of params) p.value += (p.target - p.value) * (1 - Math.exp(-dt * p.speed));
       model.update(dt * 1000);
       app.renderer.render(app.stage);
     },

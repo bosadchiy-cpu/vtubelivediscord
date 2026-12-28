@@ -34,6 +34,24 @@ export function pacer() {
   };
 }
 
+/** How fast a shown value follows the stream, per second: smooth enough to hide network jitter, but syllables and
+ * blinks last only 100-200 ms and must not be washed out. ARKit, VRM and Live2D names. */
+export const speed = (name) => (/^([aiueo]|aa|ih|ou|ee|oh)$|jawopen|mouth(open|close)|blink|eye[lr]?open/i.test(name.replaceAll('_', '')) ? 60 : 25);
+
+/** How far an expression opens the mouth by itself, as a share of a full JawOpen: its movement along the jaw's, where the
+ * jaw moves most (the chin), so a smile that only lifts the corners counts nothing. Both: Map mesh -> [x, y, z, x, y, z ...]. */
+export function mouthShare(jaw, pose) {
+  const size = (d, i) => d[i] ** 2 + d[i + 1] ** 2 + d[i + 2] ** 2;
+  let top = 0, along = 0, whole = 0;
+  for (const d of jaw.values()) for (let i = 0; i < d.length; i += 3) top = Math.max(top, size(d, i));
+  for (const [mesh, d] of jaw) for (let i = 0, p = pose.get(mesh); i < d.length; i += 3) {
+    if (size(d, i) <= top / 4) continue;
+    whole += size(d, i);
+    if (p) along += d[i] * p[i] + d[i + 1] * p[i + 1] + d[i + 2] * p[i + 2];
+  }
+  return whole ? clamp(along / whole, 0, 1) : 0;
+}
+
 /** Seconds to wait before each attempt to bring a picture back, null = stop and ask the user. The last one is
  * long because Chromium refuses WebGL for 2 minutes after a driver reset. 5 quiet minutes start the count again. */
 export function retries() {

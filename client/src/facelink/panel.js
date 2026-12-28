@@ -28,8 +28,8 @@ const EMOTIONS = [
   ['soft', 'Лёгкая улыбка', 'слабая улыбка'], ['joy', 'Радость', 'улыбка + щёки + прищур'], ['laugh', 'Смех', 'радость + открытый рот'],
   ['smirkL', 'Ухмылка ←', 'левый уголок выше'], ['smirkR', 'Ухмылка →', 'правый уголок выше'], ['doubtL', 'Недоверие ←', 'левая бровь выше'],
   ['doubtR', 'Недоверие →', 'правая бровь выше'], ['curious', 'Интерес', 'брови вверх + лёгкая улыбка'], ['surprised', 'Удивление', 'брови вверх + глаза шире + рот открыт'],
-  ['irritated', 'Раздражение', 'брови вниз'], ['angry', 'Злость', 'брови вниз + нос'], ['gloating', 'Злорадство', 'брови вниз + улыбка без щёк'],
-  ['sorrow', 'Грусть', 'брови домиком + уголки вниз'], ['suspicious', 'Подозрение', 'прищур + поворот головы'], ['disapproval', 'Неодобрение', 'сжатые губы'],
+  ['irritated', 'Раздражение', 'брови вниз'], ['angry', 'Злость', 'брови вниз + нос или верхняя губа вверх'], ['gloating', 'Злорадство', 'брови вниз + улыбка без щёк'],
+  ['sorrow', 'Грусть', 'брови домиком подолгу или с уголками вниз, хмурый прищур'], ['suspicious', 'Подозрение', 'прищур + поворот головы'], ['disapproval', 'Неодобрение', 'сжатые губы'],
   ['pout', 'Обида', 'губы трубочкой'], ['yawn', 'Зевок', 'рот широко открыт + глаза прикрыты, дольше полсекунды'],
 ];
 const METERS = { mouth: 'Рот', voice: 'Голос → рот', smile: 'Улыбка', brow: 'Брови ↑', browDown: 'Брови ↓', wide: 'Глаза шире', squint: 'Прищур, щёки', sneer: 'Нос, уголки ↓', lips: 'Губы', blink: 'Моргание', gazeX: 'Взгляд ↔', gazeY: 'Взгляд ↕', autoWeight: 'Авто-эмоция', hands: 'Руки в кадре' };
@@ -78,6 +78,8 @@ async function showPreview() {
     preview.r = r;
     r.setView(getView());
     r.render(0);
+    FL.prefs.mouths = r.mouths([...poses, ...v3extra.filter((n) => n.endsWith('Manual'))]); // room for speech under the buttons
+    FL.savePrefs();
     const c = r.capabilities;
     const source = preview.local ? 'С диска · ' + preview.local.split(/[\\/]/).pop() : 'Модель эфира';
     ui.profile.textContent = source + ' · ARKit ' + c.arkit + '/52 · Взгляд — ' + c.gaze +
@@ -328,7 +330,7 @@ function build() {
 
   const sliders = h('div', {}, SLIDERS.map(knob));
   const preset = (sens, strength, fps) => { Object.assign(p, { autoSens: sens, auto: strength }); FL.setRate(fps); rebuild(); };
-  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults, { range: p.range }); FL.savePrefs(); FL.voiceChanged(); rebuild(); } }, 'Сбросить');
+  const reset = h('button.btn', { onclick: () => { Object.assign(p, defaults, { range: p.range, mouths: p.mouths }); FL.savePrefs(); FL.voiceChanged(); rebuild(); } }, 'Сбросить');
 
   return h('div.fl', {},
     h('div.page-head', {}, h('h1', {}, 'Трекинг лица'), h('span.muted', {}, 'Веб-камера на этом ПК · MediaPipe · видео никуда не отправляется')),
@@ -371,9 +373,9 @@ function build() {
         h('div.panel', {}, ui.v3 = check('mapV3', 'Модель Avatar Link v3 и новее · расширенная мимика (100 каналов)', () => { preview.key = undefined; showPreview(); }),
           h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Включайте, только если Avatar Link v3, v4 или v5 стоит и в превью, и у получателя (VSeeFace, эфир). Меняется при выключенной камере.')),
         h('h2', {}, 'Рот при речи'),
-        h('div.panel', {}, check('voice', 'Открывать рот по голосу (микрофон), а не по камере', () => FL.voiceChanged()),
+        h('div.panel', {}, check('voice', 'Открывать рот по голосу (микрофон) в дополнение к камере', () => FL.voiceChanged()),
           h('label.field', {}, h('span.muted', {}, 'Микрофон'), ui.mic), ui.micInfo,
-          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Челюсть открывается по громкости речи, сама подстраивается под микрофон и шум комнаты. Губы, улыбка и эмоции остаются по камере; широко открытый рот без звука (удивление, зевок) камера тоже покажет. Ползунки «Рот и речь» и «Порог» работают и здесь. Звук никуда не передаётся. Без наушников рот откроет и звук из колонок.')),
+          h('p.muted', { style: 'font-size:12px;margin:4px 0 0' }, 'Громкая речь открывает рот шире, чем видит камера; громкость сама подстраивается под микрофон и шум комнаты. Рот, открытый на камере, открыт и у аватара, даже если микрофон ничего не слышит. Губы, улыбка и эмоции остаются по камере. Когда лицо хорошо видно, по одной камере рот точнее. Ползунки «Рот и речь» и «Порог» работают и здесь. Звук никуда не передаётся. Без наушников рот откроет и звук из колонок.')),
         h('h2', {}, 'Плавность и мимика'),
         h('div.panel', {}, h('div.seg', { style: 'margin-bottom:10px' },
           h('button', { onclick: () => preset(100, 60, 30), title: 'Чувствительность авто-эмоций 100%, сила 60%, плавность 30 FPS' }, 'Обычный'),

@@ -63,8 +63,9 @@ export const defaults = {
   reverseArms: false,
   hands: false, // webcam hand and finger tracking
   body: true, // the torso follows the head
-  voice: false, // speech opening of the mouth from the microphone instead of the camera
+  voice: false, // loud speech from the microphone opens the mouth too, on top of the camera
   range: null, // { channel: peak } measured by «Мой диапазон»
+  mouths: null, // { pose: how far it opens the mouth by itself, as a share of a full JawOpen } measured on the model in the preview
 };
 export function settings(data = {}) {
   const out = { ...defaults };
@@ -75,6 +76,8 @@ export function settings(data = {}) {
   out.range = null;
   if (data.range && typeof data.range === 'object')
     for (const k of ranged) if (Number.isFinite(data.range[k])) (out.range ??= {})[k] = clamp(data.range[k], basePeak(k) * 0.3, 1);
+  if (data.mouths && typeof data.mouths === 'object')
+    for (const k of [...poses, ...v3extra]) if (Number.isFinite(data.mouths[k])) (out.mouths ??= {})[k] = clamp(data.mouths[k]);
   return out;
 }
 export function normalize(frame) {
@@ -256,49 +259,59 @@ export class Motion {
     };
     // Expression map: combinations of the stretched signals (n, 0..1) are recognised as emotions,
     // then sent to the groups of the chosen model profile. cfg.autoSens moves the thresholds,
-    // cfg.auto caps the total (0 = off). A manual pose always wins.
+    // cfg.auto caps the total (0 = off). A manual pose always wins. slow = seconds its evidence gathers: brows are quick
+    // to tell, but syllables bend the mouth into smiles and pouts for a moment, above all wide open ones.
     const v3 = cfg.mapV3, MAP = v3 ? MAP_V3 : MAP_STANDARD;
     const avg = (a, b) => (n[a] + n[b]) / 2, jawN = scale(v.JawOpen, 0.05, 0.5);
     const blinkMax = Math.max(scale(v.EyeBlinkLeft, 0.12, 0.6), scale(v.EyeBlinkRight, 0.12, 0.6));
-    const emo = {};
+    const emo = {}, slow = {};
     let yawnScore = 0;
     if (ok && cfg.auto && !this.pose) {
       const sens = cfg.autoSens / 100, on = (x, a, b) => scale(x * sens, a, b);
       const smile = avg('MouthSmileLeft', 'MouthSmileRight'), cheek = avg('CheekSquintLeft', 'CheekSquintRight'),
         squint = avg('EyeSquintLeft', 'EyeSquintRight'), wide = avg('EyeWideLeft', 'EyeWideRight'),
         browDown = avg('BrowDownLeft', 'BrowDownRight'), browUp = (n.BrowInnerUp + avg('BrowOuterUpLeft', 'BrowOuterUpRight')) / 2,
-        sneer = avg('NoseSneerLeft', 'NoseSneerRight'), frown = avg('MouthFrownLeft', 'MouthFrownRight'),
+        // MediaPipe hardly ever sees a wrinkled nose, but the upper lip goes up with it.
+        lipUp = scale(avg('MouthUpperUpLeft', 'MouthUpperUpRight'), 0.1, 0.4), lift = filter('lift', lipUp, lipUp > (this.state.lift || 0) ? 0.15 : 0.5), sneer = Math.max(avg('NoseSneerLeft', 'NoseSneerRight'), lift), frown = avg('MouthFrownLeft', 'MouthFrownRight'),
         press = Math.max(avg('MouthPressLeft', 'MouthPressRight'), avg('MouthRollUpper', 'MouthRollLower')),
         smileGap = n.MouthSmileLeft - n.MouthSmileRight, browGap = n.BrowOuterUpLeft - n.BrowOuterUpRight;
       yawnScore = on(v.JawOpen, 0.3, 0.55) * (1 - smile) * (1 - wide) * scale(Math.max(blinkMax, squint), 0.15, 0.45);
       // Smile ladder: one intensity shared by light smile, joy and laughter (no stacking).
       const sym = 1 - scale(Math.abs(smileGap), 0.15, 0.45);
-      const joyLevel = on(smile * 0.6 + cheek * 0.25 + squint * 0.15, 0.3, 0.65), laughShare = scale(jawN, 0.3, 0.65);
+      // Bared teeth under brows well below their calm place are pain or disgust.
+      const joyLevel = on(smile * 0.6 + cheek * 0.25 + squint * 0.15, 0.3, 0.65) * (1 - scale(browDown, 0.6, 1));
+      this.laughing = filter('laugh', jawN, 0.4) > (this.laughing ? 0.2 : 0.4); // syllables must not switch between joy and laughter
       // A big smile squints the eyes and MediaPipe then also reports lowered brows: that is not a frown.
-      const frownLevel = on(browDown, 0.3, 0.65) * (1 - wide) * (1 - 0.8 * joyLevel), sneerShare = scale(sneer, 0.15, 0.5);
+      // What lasts: lowered brows over tightly squinted eyes turn into tears, unless the upper lip or the nose goes up.
+      const lasting = (k, x, tau) => Math.min(x, filter(k, x, tau)), serious = 1 - Math.max(smile, filter('smiled', smile, 4));
+      const lowered = on(browDown, 0.25, 0.6) * (1 - browUp) * (1 - 0.8 * joyLevel), sneerShare = scale(sneer, 0.2, 0.35);
+      const tears = lasting('tears', lowered * scale(squint, 0.3, 0.65) * (1 - sneer) * serious, 1), frownLevel = lowered * (1 - 0.9 * tears);
+      // Inner brows that stay raised over eyes that did not open wider are worry; a raise in passing is only talk.
+      const opened = Math.max(wide, scale(['EyeSquintLeft', 'EyeSquintRight'].reduce((a, k) => a + (this.zero[k] ?? 0) - this.shown(k, now), 0), 0.4, 0.8));
+      const worry = lasting('worry', on(n.BrowInnerUp, 0.5, 0.9) * serious * (1 - opened) * (1 - browDown), 1.4);
       const smirk = on(Math.abs(smileGap), 0.3, 0.6) * scale(Math.max(n.MouthSmileLeft, n.MouthSmileRight), 0.2, 0.5) * (1 - jawN);
       const doubt = on(Math.abs(browGap), 0.3, 0.6) * (1 - browDown);
-      const surprised = v.JawOpen > 0.2 ? on((browUp * 0.4 + wide * 0.3 + jawN * 0.3) * (1 - smile), 0.3, 0.6) : 0;
+      // Wide eyes and a loud syllable without raised brows are anger or fear.
+      const surprised = v.JawOpen > 0.2 ? on((browUp * 0.4 + wide * 0.3 + jawN * 0.3) * (1 - smile), 0.3, 0.6) * scale(browUp, 0.1, 0.3) : 0;
       Object.assign(emo, {
         soft: on(smile, 0.12, 0.35) * (1 - joyLevel) * sym * (1 - frownLevel),
-        joy: joyLevel * (1 - laughShare) * sym * (1 - frownLevel),
-        laugh: joyLevel * laughShare * sym * (1 - frownLevel),
+        joy: joyLevel * !this.laughing * sym * (1 - frownLevel),
+        laugh: joyLevel * this.laughing * sym * (1 - frownLevel),
         smirkL: smileGap > 0 ? smirk : 0, smirkR: smileGap < 0 ? smirk : 0,
         doubtL: browGap > 0 ? doubt : 0, doubtR: browGap < 0 ? doubt : 0,
         curious: on(browUp, 0.35, 0.7) * scale(smile, 0.08, 0.3) * (1 - jawN) * (1 - joyLevel),
         surprised,
-        irritated: frownLevel * (1 - sneerShare) * (1 - smile),
-        angry: frownLevel * sneerShare * (1 - smile),
-        gloating: frownLevel * scale(smile, 0.25, 0.55) * (1 - cheek),
-        // Sorrow needs the mouth corners down, so raised brows of surprise never read as sadness.
-        sorrow: on((n.BrowInnerUp * 0.5 + frown * 0.5) * scale(frown, 0.1, 0.35) * (1 - browDown) * (1 - smile) * (1 - wide) * (1 - jawN), 0.25, 0.55),
+        irritated: frownLevel * (1 - sneerShare) * (1 - smile * (1 - lift)),
+        angry: frownLevel * sneerShare * (1 - smile * (1 - lift)),
+        gloating: frownLevel * scale(smile, 0.25, 0.55) * (1 - cheek) * (1 - lift),
+        // Sorrow at once needs the mouth corners down, so raised brows of surprise never read as sadness.
+        sorrow: Math.max(tears, worry, on((n.BrowInnerUp * 0.5 + frown * 0.5) * scale(frown, 0.1, 0.35) * (1 - browDown) * (1 - smile) * (1 - wide) * (1 - jawN), 0.25, 0.55)),
         suspicious: on(squint, 0.35, 0.7) * scale(Math.abs(v.yaw), 0.08, 0.25) * (1 - smile) * (1 - frownLevel),
         disapproval: on(press, 0.35, 0.7) * (1 - jawN) * (1 - smile) * (1 - frownLevel),
         pout: on(n.MouthPucker * 0.6 + avg('MouthShrugUpper', 'MouthShrugLower') * 0.4, 0.45, 0.8) * (1 - jawN) * (1 - smile),
       });
+      Object.assign(slow, { irritated: 0.5 - 0.3 * frownLevel, angry: 0.5 - 0.3 * frownLevel, sorrow: 0.2, surprised: 0.3, joy: 0.45 + 0.45 * jawN * (1 - lift), laugh: 0.45 + 0.45 * jawN * (1 - lift) });
     }
-    // Sharpen: the clearest emotion leads, weaker candidates fade fast (score ratio ^3), so the face
-    // shows one readable expression instead of a mix of half-recognised ones.
     const scores = { ...emo, yawn: yawnScore };
     // Yawn: a wide jaw with closing eyes that lasts. The time gathers over 0.6 s and drains twice as fast,
     // so a loud syllable or a blink never starts it; it then holds until the mouth closes or smiles.
@@ -306,20 +319,25 @@ export class Motion {
     if (this.yawnT >= 0.6) this.yawning = true;
     if (!ok || !cfg.auto || this.pose || v.JawOpen < 0.25 || avg('MouthSmileLeft', 'MouthSmileRight') > 0.6) this.yawning = false;
     const yawn = filter('yawn', ok && (this.yawning || this.pose === 'Yawn') ? 1 : 0, 0.25);
-    if (this.yawning) for (const e in emo) emo[e] = 0;
-    const best = Math.max(0, ...Object.values(emo));
-    if (best > 0) for (const e in emo) emo[e] *= (emo[e] / best) ** 3;
-    const targets = autoTargets(MAP), want = {};
-    for (const [e, x] of Object.entries(emo)) want[MAP[e]] = Math.max(want[MAP[e]] || 0, x);
+    // One readable expression instead of a mix: the clearest emotion leads and stays until it is nearly gone or clearly beaten.
+    const targets = autoTargets(MAP), proof = {}, tau = {};
+    for (const [e, k] of Object.entries(MAP)) {
+      proof[k] = Math.min(1, (proof[k] || 0) + (this.yawning ? 0 : emo[e] || 0));
+      tau[k] = slow[e] ?? 0.45;
+    }
+    const listening = ok && cfg.auto && !this.pose;
+    for (const k of targets) proof[k] = listening ? filter('proof' + k, proof[k], tau[k]) : (this.state['proof' + k] = 0);
+    const best = targets.reduce((a, b) => (proof[b] > proof[a] ? b : a));
+    if (!(proof[this.lead] > 0.15)) this.lead = '';
+    if (proof[best] > (this.lead ? proof[this.lead] + 0.12 : 0.4)) this.lead = best;
+    const want = { [this.lead]: proof[this.lead] };
     // v3 upper-face layers fade while blinking, so they never fight the closing lids.
     const lidFade = v3 ? 1 - 0.8 * blinkMax : 1;
     const cap = 0.8 * cfg.auto / 100; // one face, not a stack of emotions
-    let raw = 0;
-    for (const k of targets) raw += want[k] || 0;
-    const norm = raw > 1 ? 1 / raw : 1, soft = {};
+    const soft = {};
     let softSum = 0;
     for (const k of targets) {
-      const target = (want[k] || 0) * norm * cap * lidFade, prev = this.state['auto' + k] || 0;
+      const target = (want[k] || 0) * cap * lidFade, prev = this.state['auto' + k] || 0;
       soft[k] = filter('auto' + k, target, target > prev ? 0.18 : 0.4); // quick in, slow out
       softSum += soft[k];
     }
@@ -327,21 +345,24 @@ export class Motion {
     const fit = softSum > cap && softSum > 0 ? cap / softSum : 1;
     for (const k of targets) soft[k] *= fit;
     softSum *= fit;
-    let manualSum = yawn;
+    let manualSum = yawn, room = 1 - yawn;
     for (const k of poses) {
       const manual = filter(k, this.pose === k && ok ? 1 : 0, 0.14 + 0.05 * gain);
       manualSum += manual;
+      room -= manual * (cfg.mouths?.[(v3 && MANUAL3[k]) || k] ?? 0.5); // half: no model has been measured yet
       if (v3 && MANUAL3[k]) { result[k] = clamp(soft[k] || 0); result[MANUAL3[k]] = manual; }
       else result[k] = clamp(manual + (soft[k] || 0));
     }
-    // A manual pose replaces the face. A soft 2.1 pose (it has a mouth) tones down the expressive
-    // shapes it also drives; v3 layers have no mouth, so nothing is damped. Blink, gaze, jaw and
-    // speech always stay at full strength.
-    const free = clamp(1 - manualSum), freeExpr = v3 ? free : free * clamp(1 - softSum * 0.5);
-    // Speech moves the jaw only 0.03-0.2 on a webcam, so the range is short and eased: small openings
-    // show, a wide-open mouth still saturates. Dead zone = the threshold slider or the camera noise.
+    // A manual pose replaces the face, but not the speech: the live mouth gets the room its own mouth leaves. A soft
+    // 2.1 pose (it has a mouth) tones down the expressive shapes it also drives; v3 layers have no mouth, so nothing
+    // is damped. Blink, gaze, jaw and speech always stay at full strength.
+    const free = clamp(1 - manualSum), damp = v3 ? 1 : clamp(1 - softSum * 0.5);
+    // Speech moves the jaw 0.03-0.4 on a webcam. Lips that part jump open a little, then the opening follows the jaw in
+    // a straight line, so syllables keep their shape instead of hanging at the ceiling. The gain slider raises the
+    // jump and shortens the line. Dead zone = the threshold slider or the camera noise.
     const jawDead = Math.max(cfg.jaw / 100, Math.min(0.04, 2 * (this.noise.JawOpen || 0))), jawGain = Math.max(cfg.mouth, 1) / 100;
-    let jaw = 1 - (1 - scale(v.JawOpen, jawDead, jawDead + (0.35 - jawDead) / jawGain)) ** 2, talk = 0;
+    const part = (0.6 * jawGain) / (jawGain + 0.6), wide = Math.max(0, v.JawOpen - jawDead);
+    let jaw = part * -Math.expm1(-wide / 0.02) + (1 - part) * clamp(wide / (0.46 / Math.min(jawGain, jawGain ** 0.62))), talk = 0;
     // The microphone posts a level every 20 ms, silence included; none for 0.5 s means it is gone
     // (denied, unplugged), only digital silence for 10 s means it is muted: the camera takes the mouth back.
     const mic = cfg.voice && now - (this.vAt ?? -Infinity) < 500 ? { db: this.vDb, live: now - (this.vHeard ?? -Infinity) < 10000 } : null;
@@ -349,11 +370,11 @@ export class Motion {
       // Speech opening from the microphone: loud syllables open, the dips between them close. The window
       // sits under the speaking level; the threshold slider adds dB above the room noise, the gain slider
       // narrows the window from above (120% = up to 3 dB under the speaking level; higher gains count less,
-      // or the mouth would hang open). The camera still opens the mouth when it is clearly wide open
-      // (surprise, yawn), which speech never reaches.
+      // or the mouth would hang open). The voice only adds: a mouth the camera sees open is open, whatever the
+      // microphone hears.
       const lo = Math.max(this.vFloor + 8 + cfg.jaw * 0.6, this.vPeak - 22 / 1.2);
       talk = scale(this.vDb, lo, lo + (Math.max(3, this.vPeak - 3 - lo) * 1.2) / Math.min(jawGain, 0.72 + 0.4 * jawGain));
-      jaw = Math.max(talk, 1 - (1 - scale(v.JawOpen, 0.25, 0.55)) ** 2);
+      jaw = Math.max(talk, jaw);
     }
     // A webcam estimates both irises noisily. Use one calibrated signed signal
     // per axis so opposing shapes cannot pull the eyes apart. Hold during blinks.
@@ -374,7 +395,16 @@ export class Motion {
     };
     // Blinks: a webcam often scores the two eyes differently, which left one lid half open. When both
     // eyes are closing they share the stronger value; a wink (other eye clearly open) stays a wink.
-    const bl = scale(v.EyeBlinkLeft, 0.12, 0.6), br = scale(v.EyeBlinkRight, 0.12, 0.6);
+    // Looking down, squinting and talking move the same scores slowly or a little, a blink is a jump: only a jump
+    // closes the lids fully at once, and they stay closed until the score falls clearly. The rest starts later and has
+    // some play, or the lids would flutter; what lasts is reached in the end.
+    const lid = (k) => {
+      const x = v[k], jump = scale(x - filter('slow' + k, x, 0.3), 0.12, 0.3), shut = this.state['shut' + k] || 0;
+      const u = scale(x, 0.18, 0.6), play = u * (1 - u), held = (this.state['held' + k] = clamp(filter('held' + k, u, 3), u - 0.5 * play, u + play));
+      this.state['shut' + k] = jump === 1 || (shut && x > Math.max(0.38, 0.65 * shut)) ? Math.max(shut, x) : 0;
+      return this.state['shut' + k] ? 1 : Math.max(jump, held);
+    };
+    const bl = lid('EyeBlinkLeft'), br = lid('EyeBlinkRight');
     const both = scale(Math.min(bl, br), 0.12, 0.35), top = Math.max(bl, br);
     const blink = { EyeBlinkLeft: bl + (top - bl) * both, EyeBlinkRight: br + (top - br) * both };
     // Brows: one up/down axis per side, so raising and frowning do not fight, with an ease-out curve so
@@ -395,20 +425,28 @@ export class Motion {
       if (k.startsWith('Brow')) tau = 0.08 + 0.21 * gain;
       if (k.startsWith('EyeBlink')) {
         u = blink[k];
-        tau = 0.015 + 0.02 * gain;
+        tau = 0.008 + 0.01 * gain;
       }
       if (k.startsWith('EyeLook')) {
         result[k] = free * Math.max(0, gaze[k]);
         continue;
       }
+      if (k.startsWith('NoseSneer')) { // the nose wrinkles when the upper lip goes up under lowered brows
+        const side = k.slice(9);
+        u = Math.max(u, scale(n['MouthUpperUp' + side], 0.1, 0.5) * n['BrowDown' + side] * Math.min(1, cfg.expr / 100));
+      }
       if (/^(EyeSquint|EyeWide|CheekSquint)/.test(k))
         u *= 1 - scale(v[k.endsWith('Left') ? 'EyeBlinkLeft' : 'EyeBlinkRight'], 0.18, 0.64);
       if (k === 'JawOpen') {
         u = jaw;
-        tau = 0.026 + 0.042 * gain;
+        tau = 0.008 + 0.02 * gain;
       }
-      if (k === 'MouthClose') u = Math.min(jaw, scale(v.MouthClose, 0.05, 0.7)) * (1 - talk); // the camera must not hold spoken lips shut
       if (SPEECH.test(k)) tau = 0.026 + 0.042 * gain;
+      if (k === 'MouthPucker') u *= 1 - 0.75 * jaw; // a wide "o" is round: both shapes in full make a tall slit
+      if (k === 'MouthClose') { // the camera must not hold spoken lips shut
+        u = Math.min(jaw, scale(v.MouthClose, 0.05, 0.7)) * (1 - talk);
+        tau = 0.008 + 0.02 * gain; // together with the jaw
+      }
       // MediaPipe fires stretch and dimples together with every smile; on the model that adds up to an
       // unnaturally wide mouth, so they fade as the smile grows.
       // The ARKit smile shape past ~60% stretches the line cheek to cheek with creases at the corners
@@ -417,7 +455,7 @@ export class Motion {
       if (/^Mouth(Stretch|Dimple)/.test(k)) u *= 1 - n[k.endsWith('Left') ? 'MouthSmileLeft' : 'MouthSmileRight'];
       // MediaPipe Tasks does not measure TongueOut.
       const live = /^(Brow|EyeBlink|JawOpen|MouthClose|Mouth(UpperUp|LowerDown|Funnel))/.test(k);
-      result[k] = (live ? free : freeExpr) * filter(k, u, ok ? tau : 0.12);
+      result[k] = (k === 'JawOpen' || SPEECH.test(k) ? clamp(room) : free) * (live ? 1 : damp) * filter(k, u, ok ? tau : 0.12);
     }
     for (const k of ['JawOpen', 'EyeBlinkLeft', 'EyeBlinkRight']) result[k] = clamp(result[k] + yawn);
     if (v3) {
